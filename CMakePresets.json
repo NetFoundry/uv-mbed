@@ -150,6 +150,24 @@
       "cacheVariables": {
         "VCPKG_TARGET_TRIPLET": "x64-mingw-static"
       }
+    },
+    {
+      "name": "x64-android",
+      "description": "BoringSSL for the x86_64 Android emulator; needs ANDROID_NDK_HOME. ctest runs the tests on the emulator through adb-run.sh",
+      "inherits": ["ci-build", "ci-std", "dev-mode", "vcpkg", "ninja"],
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "x64-android",
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake",
+        "ANDROID_ABI": "x86_64",
+        "ANDROID_PLATFORM": "android-28",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "TLSUV_TLSLIB": "boringssl",
+        "TLSUV_HTTP": "ON",
+        "TLSUV_TEST_CERTS_DIR": "/data/local/tmp/tlsuv/certs",
+        "CMAKE_CROSSCOMPILING_EMULATOR": "${sourceDir}/.github/android/adb-run.sh",
+        "VCPKG_MANIFEST_NO_DEFAULT_FEATURES": "ON",
+        "VCPKG_MANIFEST_FEATURES": "http;test;boringssl"
+      }
     }
   ]
 }

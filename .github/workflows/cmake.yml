@@ -41,6 +41,13 @@ jobs:
             tls: boringssl
             target: x64-linux
             http: ON
+          # x86_64 Android emulator (hosted runners cannot run arm64 ones). The preset's
+          # CMAKE_CROSSCOMPILING_EMULATOR is .github/android/adb-run.sh, so ctest runs the tests on
+          # the emulator, like the iOS simulator entry. A native binary has no JVM: no AndroidKeyStore.
+          - image: ubuntu
+            tls: boringssl
+            target: x64-android
+            http: ON
           - image: macOS
             tls: openssl
             target: arm64-osx
@@ -131,11 +138,18 @@ jobs:
         doNotCache: false
         runVcpkgInstall: false
 
+    - name: Android NDK
+      if: matrix.target == 'x64-android'
+      # the preset and .github/android/ci-test.sh take the NDK from here
+      run: |
+        echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:?not set on this runner image}"
+        ls "${ANDROID_NDK_HOME}"
+
     - uses: lukka/run-cmake@v10
       name: Configure build
       with:
         configurePreset: ${{ matrix.target }}
-        configurePresetAdditionalArgs: "[ `-DTLSUV_TLSLIB=${{ matrix.tls }}`, `-DTLSUV_HTTP=${{ matrix.http }}`, `-DVCPKG_MANIFEST_FEATURES='http;test;samples;${{ matrix.tls }}${{ (matrix.tls == 'mbedtls' || matrix.tls == 'applesec') && ';peer-tests' || '' }}'`, `-DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON` ]"
+        configurePresetAdditionalArgs: "[ `-DTLSUV_TLSLIB=${{ matrix.tls }}`, `-DTLSUV_HTTP=${{ matrix.http }}`, `-DVCPKG_MANIFEST_FEATURES='http;test;${{ matrix.target != 'x64-android' && 'samples;' || '' }}${{ matrix.tls }}${{ (matrix.tls == 'mbedtls' || matrix.tls == 'applesec') && ';peer-tests' || '' }}'`, `-DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON` ]"
 
     - name: Build
       id: build
@@ -173,18 +187,37 @@ jobs:
         echo "$(xcodebuild -version | head -1), booting simulator: $name, $runtime ($dev)"
         xcrun simctl bootstatus "$dev" -b
 
+    - name: enable KVM
+      if: matrix.target == 'x64-android'
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
+
     - name: Test
       env:
         TLSUV_TEST_LOG: 7
         # simctl spawn passes only SIMCTL_CHILD_-prefixed variables to the test
         SIMCTL_CHILD_TLSUV_TEST_LOG: 7
-      if: steps.build.outcome == 'success'
+      if: steps.build.outcome == 'success' && matrix.target != 'x64-android'
       run: |
         cd build
         ctest ${{ matrix.target == 'arm64-ios-simulator' && '-C Debug' || '' }} --output-on-failure --no-compress-output -T test
 
+    - name: Test on the emulator
+      if: steps.build.outcome == 'success' && matrix.target == 'x64-android'
+      uses: reactivecircus/android-emulator-runner@v2
+      env:
+        # adb-run.sh forwards it to the device
+        TLSUV_TEST_LOG: 7
+      with:
+        api-level: 34
+        arch: x86_64
+        disable-animations: true
+        script: ./.github/android/ci-test.sh
+
     - name: Memory Check
-      if: steps.build.outcome == 'success' && matrix.image == 'ubuntu'
+      if: steps.build.outcome == 'success' && matrix.image == 'ubuntu' && matrix.target != 'x64-android'
       env:
         TLSUV_TEST_LOG: 7
       run: |

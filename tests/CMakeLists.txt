@@ -56,6 +56,11 @@ if (TLSUV_TLSLIB STREQUAL "win32crypto")
     list(APPEND test_srcs win32crypto_verify_tests.cpp)
 endif ()
 
+# tlsuv__add_ca_dir() is internal to the BoringSSL backend
+if (TLSUV_TLSLIB STREQUAL "boringssl")
+    list(APPEND test_srcs boringssl_ca_dir_tests.cpp)
+endif ()
+
 if (TLSUV_HTTP)
     list(APPEND test_srcs
             http_tests.cpp

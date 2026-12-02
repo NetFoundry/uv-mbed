@@ -1,4 +1,5 @@
 add_library(boringssl-impl OBJECT
+        ca_dir.h
         engine.c
         keychain.c
         keys.c

@@ -29,6 +29,7 @@
 #include <openssl/ssl.h>
 #include <openssl/crypto.h>
 
+#include "ca_dir.h"
 #include "keys.h"
 
 #if __APPLE__
@@ -270,6 +271,26 @@ tls_context* new_boringssl_ctx(void) {
     return &c->api;
 }
 
+int tlsuv__add_ca_dir(X509_STORE* store, const char* dir) {
+    if (store == NULL || dir == NULL) {
+        return -1;
+    }
+
+    // BoringSSL's directory lookup tries both the current and the legacy (MD5) subject hash,
+    // and X509_STORE_add_lookup() returns the existing lookup of this kind, so repeating the
+    // call for the same store and directory (add_cert_dir() skips duplicates) is harmless.
+    X509_LOOKUP* lookup = X509_STORE_add_lookup(store, X509_LOOKUP_hash_dir());
+    if (lookup == NULL) {
+        UM_LOG(WARN, "failed to set up the CA directory lookup for [%s]", dir);
+        return -1;
+    }
+    if (!X509_LOOKUP_add_dir(lookup, dir, X509_FILETYPE_PEM)) {
+        UM_LOG(WARN, "failed to add CA directory [%s]", dir);
+        return -1;
+    }
+    return 0;
+}
+
 // returns NULL if the bundle is unusable: unreadable file, or non-empty buffer with no certificates
 static X509_STORE* load_certs(const char* buf, size_t buf_len) {
     X509_STORE* certs = X509_STORE_new();
@@ -427,6 +448,14 @@ static int set_ca_bundle(tls_context* tls, const char* ca, size_t ca_len) {
         // Apple deprecated all access to system CA roots store on macOS and iOS(was never available).
         // use native Apple trust verification
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, apple_ca_verify);
+#elif defined(ANDROID) || defined(__ANDROID__)
+        // Android has no /etc/ssl, the system CAs are in a directory of files named with the
+        // legacy (MD5) subject hash: the Conscrypt APEX one if the device has it (root updates
+        // go there since Android 14), otherwise /etc/security/cacerts.
+        tlsuv__add_ca_dir(SSL_CTX_get_cert_store(ctx), tlsuv__android_ca_dir());
+        // The default paths (/etc/ssl) do not exist here, but SSL_CERT_FILE and SSL_CERT_DIR
+        // still name extra CAs through them, as they did before the system store was added.
+        SSL_CTX_set_default_verify_paths(ctx);
 #else
         SSL_CTX_set_default_verify_paths(ctx);
 #endif

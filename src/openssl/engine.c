@@ -36,6 +36,11 @@
 #include "keys.h"
 #include "../keychain.h"
 
+#if defined(ANDROID) || defined(__ANDROID__)
+// the Android CA directory helpers are shared with the BoringSSL backend
+#include "../boringssl/ca_dir.h"
+#endif
+
 #if _WIN32
 #include <windows.h>
 #ifndef PATH_MAX
@@ -538,7 +543,9 @@ static int set_ca_bundle(tls_context *tls, const char *ca, size_t ca_len) {
 #elif defined(ANDROID) || defined(__ANDROID__)
         X509_STORE *ca = SSL_CTX_get_cert_store(ctx);
         X509_LOOKUP *lu = X509_STORE_add_lookup(ca, old_hash_lookup());
-        X509_LOOKUP_set_method_data(lu, (void*)"/etc/security/cacerts");
+        // the Conscrypt APEX directory if the device has it (root updates go there since
+        // Android 14), otherwise /etc/security/cacerts. The lookup keeps this string literal.
+        X509_LOOKUP_set_method_data(lu, (void*)tlsuv__android_ca_dir());
 #else
         SSL_CTX_set_default_verify_paths(ctx);
 #endif
