@@ -141,21 +141,26 @@ void free_hdr_list(um_header_list* l) {
     }
 }
 
-#define HEXIFY(c) (((c) < 10) ? '0' + (c) : 'A' + (c) - 10)
-
-static ssize_t write_url_encoded(char* buf, size_t maxlen, const char* url) {
-    static char unsafe[] = "/:\"<>%{}|\\^`";
+// Percent-encodes `str` into `buf`, which gets no terminator: every byte but the unreserved
+// characters of RFC 3986 (A-Z a-z 0-9 - . _ ~) becomes %XX, so that a form or query parser can
+// only read a value as data. A byte is taken as unsigned, whatever the signedness of char.
+//
+// returns the number of bytes written, or UV_ENOMEM if `maxlen` is too small
+static ssize_t write_url_encoded(char* buf, size_t maxlen, const char* str) {
+    static const char hex[] = "0123456789ABCDEF";
     char* p = buf;
 
 #define CHECK_APPEND(ptr, c)  if (ptr - buf < maxlen)  *ptr++ = (c); else return UV_ENOMEM
 
-    for (; *url != 0; url++) {
-        if (*url <= ' ' || strchr(unsafe, *url) != NULL) {
-            CHECK_APPEND(p, '%');
-            CHECK_APPEND(p, HEXIFY((*url >> 4) & 0xf));
-            CHECK_APPEND(p, HEXIFY(*url & 0xf));
+    for (const unsigned char* s = (const unsigned char*) str; *s != 0; s++) {
+        unsigned char c = *s;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.' || c == '_' || c == '~') {
+            CHECK_APPEND(p, (char) c);
         } else {
-            CHECK_APPEND(p, *url);
+            CHECK_APPEND(p, '%');
+            CHECK_APPEND(p, hex[c >> 4]);
+            CHECK_APPEND(p, hex[c & 0xf]);
         }
     }
 #undef CHECK_APPEND

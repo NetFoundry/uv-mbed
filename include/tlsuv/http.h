@@ -401,6 +401,9 @@ int tlsuv_http_req_data(tlsuv_http_req_t *req, const char *body, size_t bodylen,
  * set request's `Content-Type` to `application/x-www-form-urlencoded`
  * and encodes the form values into the body of the request.
  *
+ * Names and values are percent-encoded: every byte except `A-Z a-z 0-9 - . _ ~` is sent as `%XX`.
+ * Pass values as they are, a value that is already encoded is encoded again.
+ *
  * Form size is limited to 16K encoded bytes. If that size is exceeded UV_ENOMEM is returned
  * and request is cancelled (request callback is called with appropriate error code/message)
  *
@@ -413,6 +416,8 @@ int tlsuv_http_req_form(tlsuv_http_req_t *req, size_t count, const tlsuv_http_pa
 
 /**
  * Convenience method to set query parameters on the given request.
+ *
+ * Names and values are percent-encoded as in `tlsuv_http_req_form()`.
  *
  * Repeated calls will override the query, i.e. only parameters from the last call will be preserved.
  * Call with `count=0` or `params=NULL` to clear previously set parameters
