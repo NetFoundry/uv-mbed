@@ -1251,7 +1251,7 @@ TEST_CASE("URL encode", "[http]") {
 
     CHECK_THAT(query, Equals("this is a <test>!"));
 
-    CHECK_THAT(url, Catch::Matchers::EndsWith("?query=this%20is%20a%20%3Ctest%3E!"));
+    CHECK_THAT(url, Catch::Matchers::EndsWith("?query=this%20is%20a%20%3Ctest%3E%21"));
 
     std::cout << resp.req_body << std::endl;
 
@@ -1309,6 +1309,177 @@ TEST_CASE("form test", "[http]") {
 
     json_value_free(jval);
     test.run();
+}
+
+namespace {
+
+using pair_list = std::vector<std::pair<std::string, std::string>>;
+
+// What the encoder has to produce: every byte except the unreserved characters of RFC 3986
+// (A-Z a-z 0-9 - . _ ~) as %XX. Written out here, not shared with the library.
+std::string percent_encode(const std::string &s) {
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c: s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.' || c == '_' || c == '~') {
+            out += (char) c;
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 0xf];
+        }
+    }
+    return out;
+}
+
+std::string encoded_pairs(const pair_list &pairs) {
+    std::string out;
+    for (auto &[name, value]: pairs) {
+        if (!out.empty()) out += '&';
+        out += percent_encode(name) + "=" + percent_encode(value);
+    }
+    return out;
+}
+
+// Sends the pairs as the query of a GET /anything, or as the form of a POST /post, to the test
+// server and returns its JSON echo of the request.
+std::string echo_pairs(bool as_form, const pair_list &pairs) {
+    UvLoopTest test;
+    tlsuv_http_t clt{};
+    resp_capture resp(resp_body_cb);
+    DEFER {
+        tlsuv_http_close(&clt, nullptr);
+        test.drain();
+    };
+
+    tlsuv_http_init(test.loop, &clt, testServerURL("http").c_str());
+    tlsuv_http_req_t *req = tlsuv_http_req(&clt, as_form ? "POST" : "GET", as_form ? "/post" : "/anything",
+                                           resp_capture_cb, &resp);
+    std::vector<tlsuv_http_pair> list;
+    for (auto &[name, value]: pairs) {
+        list.push_back({name.c_str(), value.c_str()});
+    }
+    int rc = as_form ? tlsuv_http_req_form(req, list.size(), list.data())
+                     : tlsuv_http_req_query(req, list.size(), list.data());
+    REQUIRE(rc == 0);
+
+    test.run();
+
+    REQUIRE(resp.code == HTTP_STATUS_OK);
+    return resp.body;
+}
+
+std::string json_string_or_empty(JSON_Object *obj, const char *name) {
+    const char *s = json_object_get_string(obj, name);
+    return s ? s : "";
+}
+
+// characters a form or query parser reads as syntax, ones that are not unreserved but have no
+// special meaning, a byte above 0x7f, the unreserved set, and a name that needs encoding too
+const pair_list reserved_pairs = {
+        {"plus", "a+b"},
+        {"amp", "a&b=c"},
+        {"semi", "a;b"},
+        {"delims", "a#b?c@d[e]f"},
+        {"sub-delims", "!$'()*,"},
+        {"percent", "100%"},
+        {"pem", "MIIBIjAN+/Zz09==\n"},
+        {"utf8", "caf\xc3\xa9"},
+        {"unreserved", "AZaz09-._~"},
+        {"a+b&c=d;e", "the name is encoded too"},
+};
+
+} // namespace
+
+TEST_CASE("form values with reserved characters", "[http]") {
+    auto echo = echo_pairs(true, reserved_pairs);
+
+    auto jval = json_parse_string(echo.c_str());
+    REQUIRE(jval != nullptr);
+    DEFER { json_value_free(jval); };
+    auto json = json_value_get_object(jval);
+
+    // a form the server could not parse comes back without any fields
+    auto form = json_object_get_object(json, "form");
+    REQUIRE(form != nullptr);
+    for (auto &[name, value]: reserved_pairs) {
+        INFO("form field [" << name << "]");
+        auto values = json_object_get_array(form, name.c_str());
+        REQUIRE(values != nullptr);
+        CHECK_THAT(json_array_get_string(values, 0), Equals(value));
+    }
+    CHECK_THAT(json_string_or_empty(json, "data"), Equals(encoded_pairs(reserved_pairs)));
+}
+
+TEST_CASE("query values with reserved characters", "[http]") {
+    auto echo = echo_pairs(false, reserved_pairs);
+
+    auto jval = json_parse_string(echo.c_str());
+    REQUIRE(jval != nullptr);
+    DEFER { json_value_free(jval); };
+    auto json = json_value_get_object(jval);
+
+    auto args = json_object_get_object(json, "args");
+    REQUIRE(args != nullptr);
+    for (auto &[name, value]: reserved_pairs) {
+        INFO("query parameter [" << name << "]");
+        auto values = json_object_get_array(args, name.c_str());
+        REQUIRE(values != nullptr);
+        CHECK_THAT(json_array_get_string(values, 0), Equals(value));
+    }
+    CHECK_THAT(json_string_or_empty(json, "url"), EndsWith("?" + encoded_pairs(reserved_pairs)));
+}
+
+TEST_CASE("every byte but the unreserved ones is percent-encoded", "[http]") {
+    // as it is sent, so that a byte above 0x7f does not depend on what the server makes of it
+    bool as_form = GENERATE(false, true);
+    INFO("sent as a " << (as_form ? "form" : "query"));
+
+    std::string all;
+    for (int c = 1; c < 256; c++) {
+        all += (char) c;
+    }
+
+    auto echo = echo_pairs(as_form, {{"all", all}});
+
+    auto jval = json_parse_string(echo.c_str());
+    REQUIRE(jval != nullptr);
+    DEFER { json_value_free(jval); };
+    auto json = json_value_get_object(jval);
+
+    auto expected = "all=" + percent_encode(all);
+    if (as_form) {
+        CHECK_THAT(json_string_or_empty(json, "data"), Equals(expected));
+    } else {
+        CHECK_THAT(json_string_or_empty(json, "url"), EndsWith("?" + expected));
+    }
+}
+
+TEST_CASE("non-ASCII bytes are percent-encoded", "[http]") {
+    // char is unsigned on some platforms (ARM Linux, Android): a byte above 0x7f has to be
+    // encoded there too. Nothing else is special in this value, so that a failure here is about
+    // those bytes only. It cannot fail where char is signed.
+    bool as_form = GENERATE(false, true);
+    INFO("sent as a " << (as_form ? "form" : "query"));
+
+    const std::string value = "caf\xc3\xa9 \xe2\x82\xac"; // "café €" in UTF-8
+    auto echo = echo_pairs(as_form, {{"word", value}});
+
+    auto jval = json_parse_string(echo.c_str());
+    REQUIRE(jval != nullptr);
+    DEFER { json_value_free(jval); };
+    auto json = json_value_get_object(jval);
+
+    const std::string expected = "word=caf%C3%A9%20%E2%82%AC";
+    auto fields = json_object_get_object(json, as_form ? "form" : "args");
+    REQUIRE(fields != nullptr);
+    CHECK_THAT(json_array_get_string(json_object_get_array(fields, "word"), 0), Equals(value));
+    if (as_form) {
+        CHECK_THAT(json_string_or_empty(json, "data"), Equals(expected));
+    } else {
+        CHECK_THAT(json_string_or_empty(json, "url"), EndsWith("?" + expected));
+    }
 }
 
 TEST_CASE("form test too big", "[http]") {
