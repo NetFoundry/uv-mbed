@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // tlsuv__add_ca_dir(): the hashed CA directory lookup the BoringSSL backend uses for
-// Android's /etc/security/cacerts (files named with the legacy MD5 subject hash).
+// Android's CA directories (files named with the legacy MD5 subject hash), and
+// tlsuv__readable_dir_or(), which picks the Conscrypt APEX directory over the system one.
 // Built only for the BoringSSL backend.
 
 #include <catch2/catch_all.hpp>
@@ -22,6 +23,8 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include <dirent.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -224,3 +227,66 @@ TEST_CASE("add_ca_dir rejects NULL arguments", "[engine][ca_dir]") {
     CHECK(tlsuv__add_ca_dir(nullptr, "/etc/security/cacerts") == -1);
     CHECK(tlsuv__add_ca_dir(store.get(), nullptr) == -1);
 }
+
+TEST_CASE("readable_dir_or prefers the directory when it exists", "[engine][ca_dir]") {
+    tmp_dir preferred;
+    tmp_dir fallback;
+    CHECK(std::string(tlsuv__readable_dir_or(preferred.path.c_str(), fallback.path.c_str())) == preferred.path);
+}
+
+TEST_CASE("readable_dir_or falls back when the preferred directory does not exist", "[engine][ca_dir]") {
+    // Android before 14 has no CA directory in the Conscrypt APEX
+    tmp_dir base;
+    tmp_dir fallback;
+    auto missing = base.path + "/does-not-exist";
+    CHECK(std::string(tlsuv__readable_dir_or(missing.c_str(), fallback.path.c_str())) == fallback.path);
+}
+
+TEST_CASE("readable_dir_or falls back when the preferred path is not a directory", "[engine][ca_dir]") {
+    tmp_dir base;
+    base.put("cacerts", "a file, not a directory\n");
+    tmp_dir fallback;
+    auto file = base.path + "/cacerts";
+    // readable and executable, so only the directory check can reject it
+    REQUIRE(chmod(file.c_str(), 0755) == 0);
+    CHECK(std::string(tlsuv__readable_dir_or(file.c_str(), fallback.path.c_str())) == fallback.path);
+}
+
+TEST_CASE("readable_dir_or falls back when the preferred directory cannot be read", "[engine][ca_dir]") {
+    // root reads any directory
+    if (geteuid() == 0) {
+        SKIP("running as root");
+    }
+    tmp_dir preferred;
+    tmp_dir fallback;
+    REQUIRE(chmod(preferred.path.c_str(), 0) == 0);
+    auto picked = std::string(tlsuv__readable_dir_or(preferred.path.c_str(), fallback.path.c_str()));
+    // tmp_dir removes the directory when it goes out of scope
+    REQUIRE(chmod(preferred.path.c_str(), 0700) == 0);
+    CHECK(picked == fallback.path);
+}
+
+TEST_CASE("readable_dir_or falls back when there is no preferred directory", "[engine][ca_dir]") {
+    CHECK(std::string(tlsuv__readable_dir_or(nullptr, "/etc/security/cacerts")) == "/etc/security/cacerts");
+}
+
+#ifdef __ANDROID__
+TEST_CASE("the Android CA directory holds certificates", "[engine][ca_dir]") {
+    // whichever of the APEX and system directories the device has, the one picked must be a real
+    // CA store: a directory of hashed certificate files
+    const char *dir = tlsuv__android_ca_dir();
+    INFO("directory " << dir);
+    REQUIRE(dir != nullptr);
+
+    std::unique_ptr<DIR, decltype(&closedir)> d(opendir(dir), closedir);
+    REQUIRE(d != nullptr);
+    int certs = 0;
+    while (auto *e = readdir(d.get())) {
+        std::string name = e->d_name;
+        if (name.size() > 2 && name.compare(name.size() - 2, 2, ".0") == 0) {
+            certs++;
+        }
+    }
+    CHECK(certs > 0);
+}
+#endif

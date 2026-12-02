@@ -449,9 +449,10 @@ static int set_ca_bundle(tls_context* tls, const char* ca, size_t ca_len) {
         // use native Apple trust verification
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, apple_ca_verify);
 #elif defined(ANDROID) || defined(__ANDROID__)
-        // Android has no /etc/ssl, the system CAs are in /etc/security/cacerts, in files named
-        // with the legacy (MD5) subject hash. Same store the OpenSSL backend uses.
-        tlsuv__add_ca_dir(SSL_CTX_get_cert_store(ctx), "/etc/security/cacerts");
+        // Android has no /etc/ssl, the system CAs are in a directory of files named with the
+        // legacy (MD5) subject hash: the Conscrypt APEX one if the device has it (root updates
+        // go there since Android 14), otherwise /etc/security/cacerts.
+        tlsuv__add_ca_dir(SSL_CTX_get_cert_store(ctx), tlsuv__android_ca_dir());
         // The default paths (/etc/ssl) do not exist here, but SSL_CERT_FILE and SSL_CERT_DIR
         // still name extra CAs through them, as they did before the system store was added.
         SSL_CTX_set_default_verify_paths(ctx);
