@@ -173,7 +173,8 @@ static void free_body_cb(tlsuv_http_req_t* r, char* body, ssize_t i) {
 
 static char* encode_query(size_t count, const tlsuv_http_pair* pairs, size_t* outlen) {
 #define MAX_FORM (16 * 1024)
-    char* body = tlsuv__malloc(MAX_FORM);
+    // the encoded text may fill MAX_FORM bytes, and the terminator comes after it
+    char* body = tlsuv__malloc(MAX_FORM + 1);
     if (body == NULL) {
         return NULL;
     }

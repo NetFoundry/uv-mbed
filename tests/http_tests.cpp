@@ -1516,6 +1516,56 @@ TEST_CASE("form test too big", "[http]") {
     REQUIRE(resp.status == "form data too big");
 }
 
+// The form is limited to 16K encoded bytes. The terminator that ends the encoded body has to fit
+// in the buffer too, and a write past it is not an assertion: a memory checker (ASan, valgrind)
+// is what fails this test before the fix.
+TEST_CASE("form that fills the size limit exactly", "[http]") {
+    constexpr size_t limit = 16 * 1024;
+    // "a=" and the value fill the limit exactly: with plain bytes, and with an escape at the end
+    const std::string value = GENERATE(std::string(limit - 2, 'x'), std::string(limit - 2 - 3, 'x') + "+");
+    INFO("value of " << value.size() << " bytes, ending in " << value.back());
+
+    auto echo = echo_pairs(true, {{"a", value}});
+
+    auto jval = json_parse_string(echo.c_str());
+    REQUIRE(jval != nullptr);
+    DEFER { json_value_free(jval); };
+    auto json = json_value_get_object(jval);
+
+    auto body = json_string_or_empty(json, "data");
+    CHECK(body.size() == limit);
+    CHECK_THAT(body, Equals("a=" + percent_encode(value)));
+
+    auto form = json_object_get_object(json, "form");
+    REQUIRE(form != nullptr);
+    CHECK_THAT(json_array_get_string(json_object_get_array(form, "a"), 0), Equals(value));
+}
+
+TEST_CASE("form one byte over the size limit", "[http]") {
+    constexpr size_t limit = 16 * 1024;
+    UvLoopTest test;
+
+    tlsuv_http_t clt{};
+    resp_capture resp(resp_body_cb);
+    DEFER {
+        tlsuv_http_close(&clt, nullptr);
+        test.drain();
+    };
+
+    tlsuv_http_init(test.loop, &clt, testServerURL("http").c_str());
+    tlsuv_http_req_t *req = tlsuv_http_req(&clt, "POST", "/post", resp_capture_cb, &resp);
+
+    // "a=" and the value are one byte more than the limit
+    const std::string value(limit - 1, 'x');
+    tlsuv_http_pair pair = {"a", value.c_str()};
+    REQUIRE(tlsuv_http_req_form(req, 1, &pair) == UV_ENOMEM);
+
+    test.run();
+
+    CHECK(resp.code == UV_ENOMEM);
+    CHECK(resp.status == "form data too big");
+}
+
 TEST_CASE("test req header too big", "[http]") {
     std::string scheme = GENERATE("http", "https");
 
