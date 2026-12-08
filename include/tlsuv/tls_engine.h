@@ -338,7 +338,7 @@ struct tls_context_s {
     int (*load_cert)(tlsuv_certificate_t *cert, const char *buf, size_t buflen);
 
     /**
-     * generate private key.
+     * generate private key: EC, curve P-384.
      * caller should call tls_context_api::free_key() to clear memory associated with the key
      * @param pk (out) address where tls_private_key handle will be stored.
      * @returns 0 on success, or error code
@@ -346,7 +346,8 @@ struct tls_context_s {
     int (*generate_key)(tlsuv_private_key_t *pk);
 
     /**
-     * generate private key on a PKCS#11 token.
+     * generate private key on a PKCS#11 token: EC, curve P-384 (or the largest curve
+     * the token supports, if that is smaller than P-384).
      * caller should call tls_context_api::free_key() to clear memory associated with the key
      * @param pk (out) address where tls_private_key handle will be stored.
      * @returns 0 on success, or error code
@@ -365,6 +366,16 @@ struct tls_context_s {
 
     int (*load_pkcs11_key)(tlsuv_private_key_t *pk, const char* pkcs11driver, const char *slot, const char *pin, const char *id, const char *label);
 
+    /**
+     * generate private key in the platform keychain: EC, curve P-384. The Windows keychain
+     * falls back to P-256 (and logs a warning) if its key storage provider does not support
+     * P-384; a keychain registered with tlsuv_set_keychain() chooses its own curve
+     * (see keychain_t::gen_key).
+     * caller should call tls_context_api::free_key() to clear memory associated with the key
+     * @param pk (out) address where tls_private_key handle will be stored.
+     * @param id name of the key in the keychain
+     * @returns 0 on success, or error code
+     */
     int (*generate_keychain_key)(tlsuv_private_key_t *pk, const char *id);
     int (*load_keychain_key)(tlsuv_private_key_t *pk, const char *name);
     int (*remove_keychain_key)(const char *name);

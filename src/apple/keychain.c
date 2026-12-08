@@ -48,10 +48,10 @@ static int gen_key(keychain_key_t *pk, enum keychain_key_type type, const char *
     }
 
     UM_LOG(DEBG, "generating key[%s]", name);
-    // P-256, not P-521: Network.framework (applesec) sends an invalid TLS 1.3
-    // CertificateVerify for P-521 client keys, and P-256 is supported everywhere
-    // (and is the only curve the Secure Enclave has)
-    static int32_t ec_size = 256;
+    // P-384 (the NSA CNSA curve), not P-521: Network.framework (applesec) sends an
+    // invalid TLS 1.3 CertificateVerify for P-521 client keys. These are not Secure
+    // Enclave keys, which would be limited to P-256.
+    static int32_t ec_size = 384;
     static int rsa_size = 4096;
 
     CFNumberRef bits = NULL;

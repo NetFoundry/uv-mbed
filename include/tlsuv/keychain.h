@@ -21,6 +21,8 @@ typedef void* keychain_key_t;
 // generic keychain API
 typedef struct keychain_s keychain_t;
 struct keychain_s {
+    // keychain_key_ec keys are expected to be P-384 (tlsuv generates its CSRs for
+    // them with SHA-384)
     int (*gen_key)(keychain_key_t *pk, enum keychain_key_type type, const char *name);
     int (*load_key)(keychain_key_t*, const char *name);
     int (*rem_key)(const char *name);

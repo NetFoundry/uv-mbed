@@ -1496,7 +1496,7 @@ goto on_error;            \
             goto on_error;
         }
     } else {
-        ssl_check(X509_REQ_sign(req, pk, EVP_sha256()));
+        ssl_check(X509_REQ_sign(req, pk, csr_digest(pk)));
     }
     ssl_check(PEM_write_bio_X509_REQ(b, req));
 

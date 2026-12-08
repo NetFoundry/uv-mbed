@@ -16,6 +16,7 @@
 #include "fixtures.h"
 #include "mock_keychain.h"
 #include "p11.h"
+#include "pem_der.h"
 #include "util.h"
 
 #include <cstring>
@@ -24,6 +25,84 @@
 
 #define xstr(s) str__(s)
 #define str__(s) #s
+
+// the CSR of `key` is signed with `want`, not with `unwanted`, and (where a crypto
+// library is available) its signature verifies against its own public key
+static void check_csr_signature(tls_context *ctx, tlsuv_private_key_t key, Oid want, Oid unwanted) {
+    if (ctx->generate_csr_to_pem == nullptr) {
+        return; // this TLS backend does not generate CSRs
+    }
+
+    char *pem = nullptr;
+    size_t pemlen = 0;
+    REQUIRE(ctx->generate_csr_to_pem(key, &pem, &pemlen, "CN", "csr-test", NULL) == 0);
+    std::string csr(pem, pemlen);
+    free(pem);
+
+    auto der = pem_der(csr);
+    CHECK(der_has(der, want));
+    CHECK_FALSE(der_has(der, unwanted));
+#ifdef TEST_HAVE_OPENSSL_API
+    CHECK(!verify_csr(csr).empty());
+#endif
+}
+
+// The Windows key storage provider may not offer P-384 (some TPMs only do P-256):
+// its keychain then generates a P-256 key and logs a warning. Every other keychain
+// must generate P-384.
+#ifdef _WIN32
+static constexpr bool keychain_may_fall_back = true;
+#else
+static constexpr bool keychain_may_fall_back = false;
+#endif
+
+// the public key of `key` is on P-384
+static bool is_p384(tlsuv_private_key_t key) {
+    auto pub = key->pubkey(key);
+    REQUIRE(pub != nullptr);
+
+    char *pem = nullptr;
+    size_t pemlen = 0;
+    REQUIRE(pub->to_pem(pub, &pem, &pemlen) == 0);
+    bool p384 = der_has(pem_der(std::string(pem, pemlen)), Oid::Secp384r1);
+    free(pem);
+    pub->free(pub);
+    return p384;
+}
+
+TEST_CASE("generated key is P-384", "[key]") {
+    tls_context *ctx = default_tls_context();
+
+    tlsuv_private_key_t key = nullptr;
+    REQUIRE(ctx->generate_key(&key) == 0);
+
+    auto pub = key->pubkey(key);
+    REQUIRE(pub != nullptr);
+    char *pem = nullptr;
+    size_t pemlen = 0;
+    REQUIRE(pub->to_pem(pub, &pem, &pemlen) == 0);
+    CHECK(der_has(pem_der(std::string(pem, pemlen)), Oid::Secp384r1));
+
+    free(pem);
+    pub->free(pub);
+    key->free(key);
+    ctx->free_ctx(ctx);
+}
+
+TEST_CASE("CSR of a generated key is signed with SHA-384", "[engine]") {
+    tls_context *ctx = default_tls_context();
+    if (ctx->generate_csr_to_pem == nullptr) {
+        ctx->free_ctx(ctx);
+        SKIP("TLS does not implement CSR generation");
+    }
+
+    tlsuv_private_key_t key = nullptr;
+    REQUIRE(ctx->generate_key(&key) == 0);
+    check_csr_signature(ctx, key, Oid::EcdsaSha384, Oid::EcdsaSha256);
+
+    key->free(key);
+    ctx->free_ctx(ctx);
+}
 
 
 TEST_CASE("key gen", "[key]") {
@@ -125,6 +204,8 @@ iemZJfIkLzyuwra/o7WkK+hK
 )";
         REQUIRE(0 == ctx->load_key(&key, pem, strlen(pem)));
         check_key(key);
+        // an RSA key signs its CSR with RSA, not ECDSA
+        check_csr_signature(ctx, key, Oid::RsaSha256, Oid::EcdsaSha256);
     }
 
     WHEN("RSA traditional")
@@ -158,6 +239,7 @@ xXZg4bmeG+pKDj27FtV550iez1viN5pqTWYvpyp06zdi2KiaxM7mUVo=
 -----END RSA PRIVATE KEY-----)";
         REQUIRE(0 == ctx->load_key(&key, rsa, strlen(rsa)));
         check_key(key);
+        check_csr_signature(ctx, key, Oid::RsaSha256, Oid::EcdsaSha256);
     }
     WHEN("load EC key") {
         const char *pem = R"(-----BEGIN EC PRIVATE KEY-----
@@ -168,6 +250,8 @@ wUCYxPvYv6zrPXOi81bMLKDK555IaxEjBQ==
 )";
         REQUIRE(0 == ctx->load_key(&key, pem, strlen(pem)));
         check_key(key);
+        // an existing P-256 key keeps its SHA-256 CSR
+        check_csr_signature(ctx, key, Oid::EcdsaSha256, Oid::EcdsaSha384);
     }
 
     WHEN("load EC[PKCS8] key") {
@@ -179,6 +263,7 @@ JlTFCo9+PRbDqDeGVht898nBQJjE+9i/rOs9c6LzVswsoMrnnkhrESMF
 )";
         REQUIRE(0 == ctx->load_key(&key, pem, strlen(pem)));
         check_key(key);
+        check_csr_signature(ctx, key, Oid::EcdsaSha256, Oid::EcdsaSha384);
     }
     key->free(key);
     ctx->free_ctx(ctx);
@@ -340,6 +425,8 @@ TEST_CASE("gen-pkcs11-key", "[key]") {
             CHECK(pem != nullptr);
             CHECK(pemlen > 0);
             Catch::cout() << std::string(pem, pemlen);
+            // the token may offer more (SoftHSM: P-521), generation stops at P-384
+            CHECK(der_has(pem_der(std::string(pem, pemlen)), Oid::Secp384r1));
         }
         pub->free(pub);
         free(pem);
@@ -379,6 +466,13 @@ TEST_CASE("keychain", "[key]") {
             if (!removed) tls->remove_keychain_key(name.c_str());
         };
 
+        bool p384 = is_p384(pk);
+        if (keychain_may_fall_back && !p384) {
+            WARN("the keychain generated a P-256 key: its key storage provider does not offer P-384");
+        } else {
+            CHECK(p384);
+        }
+
         char data[1024];
         uv_random(nullptr, nullptr, data, sizeof(data), 0, nullptr);
         size_t datalen = sizeof(data);
@@ -405,6 +499,12 @@ TEST_CASE("keychain", "[key]") {
                 CHECK(0 == pub->verify(pub, hash_SHA256, data, datalen, sig, siglen));
                 pub->free(pub);
             }
+        }
+
+        WHEN("it signs a CSR") {
+            // the digest follows the curve of the generated key
+            check_csr_signature(tls, pk, p384 ? Oid::EcdsaSha384 : Oid::EcdsaSha256,
+                                p384 ? Oid::EcdsaSha256 : Oid::EcdsaSha384);
         }
 
         WHEN("it can be loaded by name") {
