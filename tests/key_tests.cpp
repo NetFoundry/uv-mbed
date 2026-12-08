@@ -47,6 +47,29 @@ static void check_csr_signature(tls_context *ctx, tlsuv_private_key_t key, Oid w
 #endif
 }
 
+// The Windows key storage provider may not offer P-384 (some TPMs only do P-256):
+// its keychain then generates a P-256 key and logs a warning. Every other keychain
+// must generate P-384.
+#ifdef _WIN32
+static constexpr bool keychain_may_fall_back = true;
+#else
+static constexpr bool keychain_may_fall_back = false;
+#endif
+
+// the public key of `key` is on P-384
+static bool is_p384(tlsuv_private_key_t key) {
+    auto pub = key->pubkey(key);
+    REQUIRE(pub != nullptr);
+
+    char *pem = nullptr;
+    size_t pemlen = 0;
+    REQUIRE(pub->to_pem(pub, &pem, &pemlen) == 0);
+    bool p384 = der_has(pem_der(std::string(pem, pemlen)), Oid::Secp384r1);
+    free(pem);
+    pub->free(pub);
+    return p384;
+}
+
 TEST_CASE("generated key is P-384", "[key]") {
     tls_context *ctx = default_tls_context();
 
@@ -443,6 +466,13 @@ TEST_CASE("keychain", "[key]") {
             if (!removed) tls->remove_keychain_key(name.c_str());
         };
 
+        bool p384 = is_p384(pk);
+        if (keychain_may_fall_back && !p384) {
+            WARN("the keychain generated a P-256 key: its key storage provider does not offer P-384");
+        } else {
+            CHECK(p384);
+        }
+
         char data[1024];
         uv_random(nullptr, nullptr, data, sizeof(data), 0, nullptr);
         size_t datalen = sizeof(data);
@@ -464,7 +494,6 @@ TEST_CASE("keychain", "[key]") {
                 if (pem) {
                     CHECK_THAT(pem, Catch::Matchers::StartsWith("-----BEGIN PUBLIC KEY-----"));
                     std::cout << std::string(pem, pem_len) << std::endl;
-                    CHECK(der_has(pem_der(std::string(pem, pem_len)), Oid::Secp384r1));
                     free(pem);
                 }
                 CHECK(0 == pub->verify(pub, hash_SHA256, data, datalen, sig, siglen));
@@ -473,7 +502,9 @@ TEST_CASE("keychain", "[key]") {
         }
 
         WHEN("it signs a CSR") {
-            check_csr_signature(tls, pk, Oid::EcdsaSha384, Oid::EcdsaSha256);
+            // the digest follows the curve of the generated key
+            check_csr_signature(tls, pk, p384 ? Oid::EcdsaSha384 : Oid::EcdsaSha256,
+                                p384 ? Oid::EcdsaSha256 : Oid::EcdsaSha384);
         }
 
         WHEN("it can be loaded by name") {
