@@ -151,7 +151,7 @@ int p11_gen_key(p11_context *p11, p11_key_ctx *p11_key, const char *label) {
     CK_ULONG keysize = 0;
     CK_RV rv;
     for (int i = 0; i < sizeof(try_types)/sizeof(try_types[0]); i++) {
-        rv = p11->funcs->C_GetMechanismInfo(p11->slot_id, try_types[0], &info);
+        rv = p11->funcs->C_GetMechanismInfo(p11->slot_id, try_types[i], &info);
         if (rv == CKR_OK && (info.flags & CKF_GENERATE_KEY_PAIR)) {
             mech.mechanism = try_types[i];
             keysize = info.ulMaxKeySize;
@@ -170,6 +170,17 @@ int p11_gen_key(p11_context *p11, p11_key_ctx *p11_key, const char *label) {
     // a token that tops out below it keeps its own maximum
     if (keytype == CKK_EC && keysize > 384) {
         keysize = 384;
+    }
+    // likewise RSA: 3072 bits (CNSA 1.0), not the token's largest (SoftHSM reports
+    // 16384), moved into the range the token supports
+    if (keytype == CKK_RSA) {
+        keysize = 3072;
+        if (info.ulMaxKeySize != 0 && keysize > info.ulMaxKeySize) {
+            keysize = info.ulMaxKeySize;
+        }
+        if (keysize < info.ulMinKeySize) {
+            keysize = info.ulMinKeySize;
+        }
     }
     UM_LOG(DEBG, "found key generation mechanism[%lu] for key type[%lu] size[%ld]", mech.mechanism, keytype, keysize);
 

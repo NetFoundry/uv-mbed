@@ -436,6 +436,138 @@ TEST_CASE("gen-pkcs11-key", "[key]") {
 }
 #endif
 
+namespace {
+// A PKCS#11 token that is only a table of functions: p11_gen_key reaches the token
+// through nothing else, so these tests need no PKCS#11 library and run on every backend.
+struct StubMechanism {
+    bool present = false;
+    CK_ULONG min = 0, max = 0; // the key sizes the token reports
+};
+
+struct StubToken {
+    StubMechanism ec, rsa;
+    int generated = 0;               // C_GenerateKeyPair calls
+    CK_MECHANISM_TYPE mechanism = 0; // what it was asked to generate with
+    CK_ULONG modulus_bits = 0;       // CKA_MODULUS_BITS of the public key template
+    std::string ec_params;           // CKA_EC_PARAMS of the public key template, in hex
+};
+
+StubToken *current_token = nullptr; // the C callbacks carry no context
+
+CK_RV stub_get_mechanism_info(CK_SLOT_ID, CK_MECHANISM_TYPE type, CK_MECHANISM_INFO_PTR info) {
+    const StubMechanism *m = nullptr;
+    if (type == CKM_EC_KEY_PAIR_GEN) m = &current_token->ec;
+    if (type == CKM_RSA_PKCS_KEY_PAIR_GEN) m = &current_token->rsa;
+    if (m == nullptr || !m->present) return CKR_MECHANISM_INVALID;
+
+    info->ulMinKeySize = m->min;
+    info->ulMaxKeySize = m->max;
+    info->flags = CKF_GENERATE_KEY_PAIR;
+    return CKR_OK;
+}
+
+CK_RV stub_generate_random(CK_SESSION_HANDLE, CK_BYTE_PTR data, CK_ULONG len) {
+    memset(data, 0x5a, len);
+    return CKR_OK;
+}
+
+CK_RV stub_generate_key_pair(CK_SESSION_HANDLE, CK_MECHANISM_PTR mech,
+                             CK_ATTRIBUTE_PTR pub, CK_ULONG npub, CK_ATTRIBUTE_PTR, CK_ULONG,
+                             CK_OBJECT_HANDLE_PTR pubh, CK_OBJECT_HANDLE_PTR privh) {
+    current_token->generated++;
+    current_token->mechanism = mech->mechanism;
+    for (CK_ULONG i = 0; i < npub; i++) {
+        if (pub[i].type == CKA_MODULUS_BITS) {
+            current_token->modulus_bits = *static_cast<CK_ULONG *>(pub[i].pValue);
+        }
+        if (pub[i].type == CKA_EC_PARAMS) {
+            auto bytes = static_cast<const unsigned char *>(pub[i].pValue);
+            for (CK_ULONG b = 0; b < pub[i].ulValueLen; b++) {
+                char hex[3];
+                snprintf(hex, sizeof(hex), "%02x", bytes[b]);
+                current_token->ec_params += hex;
+            }
+        }
+    }
+    *pubh = 1;
+    *privh = 2;
+    return CKR_OK;
+}
+
+// p11_gen_key against `token`; returns its result
+int gen_key_on(StubToken &token) {
+    CK_FUNCTION_LIST funcs = {};
+    funcs.C_GetMechanismInfo = stub_get_mechanism_info;
+    funcs.C_GenerateRandom = stub_generate_random;
+    funcs.C_GenerateKeyPair = stub_generate_key_pair;
+
+    p11_context p11 = {};
+    p11.funcs = &funcs;
+    p11_key_ctx key = {};
+
+    current_token = &token;
+    int rc = p11_gen_key(&p11, &key, "stub-key");
+    current_token = nullptr;
+    return rc;
+}
+
+// DER of the curve OIDs: secp384r1 (1.3.132.0.34), prime256v1 (1.2.840.10045.3.1.7)
+const std::string kP384Params = "06052b81040022";
+const std::string kP256Params = "06082a8648ce3d030107";
+} // namespace
+
+TEST_CASE("pkcs11 key generation uses EC P-384 on a token that offers more", "[key]") {
+    StubToken token;
+    token.ec = {true, 112, 521}; // SoftHSM
+    token.rsa = {true, 512, 16384};
+
+    REQUIRE(gen_key_on(token) == 0);
+    CHECK(token.mechanism == CKM_EC_KEY_PAIR_GEN);
+    CHECK(token.ec_params == kP384Params);
+}
+
+TEST_CASE("pkcs11 key generation keeps the curve of a token that tops out below P-384", "[key]") {
+    StubToken token;
+    token.ec = {true, 112, 256};
+
+    REQUIRE(gen_key_on(token) == 0);
+    CHECK(token.mechanism == CKM_EC_KEY_PAIR_GEN);
+    CHECK(token.ec_params == kP256Params);
+}
+
+TEST_CASE("pkcs11 key generation falls back to RSA on a token without EC", "[key]") {
+    StubToken token;
+    token.rsa = {true, 512, 16384}; // SoftHSM reports up to 16384 bits
+
+    REQUIRE(gen_key_on(token) == 0);
+    CHECK(token.mechanism == CKM_RSA_PKCS_KEY_PAIR_GEN);
+    // 3072 bits (CNSA 1.0), not the token's largest
+    CHECK(token.modulus_bits == 3072);
+}
+
+TEST_CASE("pkcs11 RSA key size stays within what the token supports", "[key]") {
+    auto [min, max, want] = GENERATE(table<CK_ULONG, CK_ULONG, CK_ULONG>({
+        {512, 2048, 2048},   // a token that tops out below 3072 keeps its maximum
+        {4096, 8192, 4096},  // one that starts above it keeps its minimum
+        {0, 0, 3072},        // one that reports no range gets the default
+    }));
+    CAPTURE(min, max);
+
+    StubToken token;
+    token.rsa = {true, min, max};
+
+    REQUIRE(gen_key_on(token) == 0);
+    CHECK(token.mechanism == CKM_RSA_PKCS_KEY_PAIR_GEN);
+    CHECK(token.modulus_bits == want);
+}
+
+TEST_CASE("pkcs11 key generation fails on a token that generates no key pairs", "[key]") {
+    StubToken token;
+
+    CHECK(gen_key_on(token) != 0);
+    CHECK(token.generated == 0);
+}
+
 TEST_CASE("keychain", "[key]") {
 #ifdef TEST_HAVE_OPENSSL_API
     mock_keychain_register(); // platforms without a keychain use the software one
