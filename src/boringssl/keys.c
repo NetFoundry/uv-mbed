@@ -307,13 +307,20 @@ int load_key(tlsuv_private_key_t* key, const char* keydata, size_t keydatalen) {
     return rc;
 }
 
+const EVP_MD* csr_digest(EVP_PKEY* pkey) {
+    if (EVP_PKEY_id(pkey) == EVP_PKEY_EC && EVP_PKEY_bits(pkey) == 384) {
+        return EVP_sha384();
+    }
+    return EVP_sha256();
+}
+
 int gen_key(tlsuv_private_key_t* key) {
     int rc = 0;
 
     EVP_PKEY* pk = EVP_PKEY_new();
     EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
     EVP_PKEY_keygen_init(pctx);
-    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, NID_X9_62_prime256v1);
+    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, NID_secp384r1);
 
     if (!EVP_PKEY_keygen(pctx, &pk)) {
         uint32_t err = ERR_get_error();

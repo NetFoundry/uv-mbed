@@ -44,7 +44,7 @@ extern int win32crypto_generate_key(tlsuv_private_key_t *key) {
     SECURITY_STATUS rc;
     if (
         (rc = NCryptOpenStorageProvider(&ph, MS_KEY_STORAGE_PROVIDER, 0)) == ERROR_SUCCESS &&
-        (rc = NCryptCreatePersistedKey(ph, &kh, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0, 0)) == ERROR_SUCCESS &&
+        (rc = NCryptCreatePersistedKey(ph, &kh, BCRYPT_ECDSA_P384_ALGORITHM, NULL, 0, 0)) == ERROR_SUCCESS &&
         (rc = NCryptSetProperty(kh, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE*)&export_flags, sizeof(export_flags), 0)) == ERROR_SUCCESS &&
         (rc = NCryptFinalizeKey(kh, 0)) == ERROR_SUCCESS
     ) {
@@ -506,18 +506,26 @@ int win32crypto_gen_keychain_key(tlsuv_private_key_t *pk, const char *id) {
 
     wchar_t *name = key_name(id);
     NCRYPT_KEY_HANDLE kh = 0;
+    int used = -1;
     for (int i = 0; i < sizeof(key_algos)/sizeof(key_algos[0]); i++) {
         SECURITY_STATUS rc = NCryptCreatePersistedKey(prov, &kh, key_algos[i], name, 0, 0);
         if (rc != ERROR_SUCCESS) continue;
 
         rc = NCryptFinalizeKey(kh, 0);
-        if (rc == ERROR_SUCCESS) break;
+        if (rc == ERROR_SUCCESS) {
+            used = i;
+            break;
+        }
 
         NCryptDeleteKey(kh, NCRYPT_SILENT_FLAG);
         NCryptFreeObject(kh);
         kh = 0;
     }
     tlsuv__free(name);
+    if (kh && used > 0) {
+        // key_algos[0] is P-384: a P-256 key is not what callers expect
+        UM_LOG(WARN, "key storage provider could not create a P-384 key, generated key[%s] with a smaller curve", id);
+    }
 
     if (kh) {
         *pk = (tlsuv_private_key_t)new_private_key(prov, kh);

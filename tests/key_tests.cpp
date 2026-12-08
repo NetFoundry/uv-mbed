@@ -16,6 +16,7 @@
 #include "fixtures.h"
 #include "mock_keychain.h"
 #include "p11.h"
+#include "pem_der.h"
 #include "util.h"
 
 #include <cstring>
@@ -24,6 +25,61 @@
 
 #define xstr(s) str__(s)
 #define str__(s) #s
+
+// the CSR of `key` is signed with `want`, not with `unwanted`, and (where a crypto
+// library is available) its signature verifies against its own public key
+static void check_csr_signature(tls_context *ctx, tlsuv_private_key_t key, Oid want, Oid unwanted) {
+    if (ctx->generate_csr_to_pem == nullptr) {
+        return; // this TLS backend does not generate CSRs
+    }
+
+    char *pem = nullptr;
+    size_t pemlen = 0;
+    REQUIRE(ctx->generate_csr_to_pem(key, &pem, &pemlen, "CN", "csr-test", NULL) == 0);
+    std::string csr(pem, pemlen);
+    free(pem);
+
+    auto der = pem_der(csr);
+    CHECK(der_has(der, want));
+    CHECK_FALSE(der_has(der, unwanted));
+#ifdef TEST_HAVE_OPENSSL_API
+    CHECK(!verify_csr(csr).empty());
+#endif
+}
+
+TEST_CASE("generated key is P-384", "[key]") {
+    tls_context *ctx = default_tls_context();
+
+    tlsuv_private_key_t key = nullptr;
+    REQUIRE(ctx->generate_key(&key) == 0);
+
+    auto pub = key->pubkey(key);
+    REQUIRE(pub != nullptr);
+    char *pem = nullptr;
+    size_t pemlen = 0;
+    REQUIRE(pub->to_pem(pub, &pem, &pemlen) == 0);
+    CHECK(der_has(pem_der(std::string(pem, pemlen)), Oid::Secp384r1));
+
+    free(pem);
+    pub->free(pub);
+    key->free(key);
+    ctx->free_ctx(ctx);
+}
+
+TEST_CASE("CSR of a generated key is signed with SHA-384", "[engine]") {
+    tls_context *ctx = default_tls_context();
+    if (ctx->generate_csr_to_pem == nullptr) {
+        ctx->free_ctx(ctx);
+        SKIP("TLS does not implement CSR generation");
+    }
+
+    tlsuv_private_key_t key = nullptr;
+    REQUIRE(ctx->generate_key(&key) == 0);
+    check_csr_signature(ctx, key, Oid::EcdsaSha384, Oid::EcdsaSha256);
+
+    key->free(key);
+    ctx->free_ctx(ctx);
+}
 
 
 TEST_CASE("key gen", "[key]") {
@@ -168,6 +224,8 @@ wUCYxPvYv6zrPXOi81bMLKDK555IaxEjBQ==
 )";
         REQUIRE(0 == ctx->load_key(&key, pem, strlen(pem)));
         check_key(key);
+        // an existing P-256 key keeps its SHA-256 CSR
+        check_csr_signature(ctx, key, Oid::EcdsaSha256, Oid::EcdsaSha384);
     }
 
     WHEN("load EC[PKCS8] key") {
@@ -179,6 +237,7 @@ JlTFCo9+PRbDqDeGVht898nBQJjE+9i/rOs9c6LzVswsoMrnnkhrESMF
 )";
         REQUIRE(0 == ctx->load_key(&key, pem, strlen(pem)));
         check_key(key);
+        check_csr_signature(ctx, key, Oid::EcdsaSha256, Oid::EcdsaSha384);
     }
     key->free(key);
     ctx->free_ctx(ctx);
@@ -340,6 +399,8 @@ TEST_CASE("gen-pkcs11-key", "[key]") {
             CHECK(pem != nullptr);
             CHECK(pemlen > 0);
             Catch::cout() << std::string(pem, pemlen);
+            // the token may offer more (SoftHSM: P-521), generation stops at P-384
+            CHECK(der_has(pem_der(std::string(pem, pemlen)), Oid::Secp384r1));
         }
         pub->free(pub);
         free(pem);
@@ -400,11 +461,16 @@ TEST_CASE("keychain", "[key]") {
                 if (pem) {
                     CHECK_THAT(pem, Catch::Matchers::StartsWith("-----BEGIN PUBLIC KEY-----"));
                     std::cout << std::string(pem, pem_len) << std::endl;
+                    CHECK(der_has(pem_der(std::string(pem, pem_len)), Oid::Secp384r1));
                     free(pem);
                 }
                 CHECK(0 == pub->verify(pub, hash_SHA256, data, datalen, sig, siglen));
                 pub->free(pub);
             }
+        }
+
+        WHEN("it signs a CSR") {
+            check_csr_signature(tls, pk, Oid::EcdsaSha384, Oid::EcdsaSha256);
         }
 
         WHEN("it can be loaded by name") {

@@ -252,7 +252,7 @@ static const char* tls_strerror(long code) {
 // --------------------------------------------------------------------- keys
 
 static int gen_key(tlsuv_private_key_t* key_ref) {
-    int32_t bits = 256;
+    int32_t bits = 384; // P-384
     CFNumberRef size = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bits);
 
     CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
@@ -1792,13 +1792,27 @@ static bool der_put_rdn(struct tlsuv_buf* name, const char* id, const char* val)
     return ok;
 }
 
+// size in bits of an EC key (the curve: 256, 384, 521), 0 if Security does not say
+static int ec_key_bits(SecKeyRef key) {
+    int bits = 0;
+    CFDictionaryRef attrs = SecKeyCopyAttributes(key);
+    if (attrs == NULL) return 0;
+    CFNumberRef num = CFDictionaryGetValue(attrs, kSecAttrKeySizeInBits);
+    if (num != NULL) {
+        CFNumberGetValue(num, kCFNumberIntType, &bits);
+    }
+    CFRelease(attrs);
+    return bits;
+}
+
 //   CertificationRequest ::= SEQUENCE {
 //       certificationRequestInfo SEQUENCE { version INTEGER (0), subject Name,
 //                                           subjectPKInfo SubjectPublicKeyInfo,
 //                                           attributes [0] SET OF Attribute (empty) },
 //       signatureAlgorithm AlgorithmIdentifier,
 //       signature BIT STRING }
-// signed with SHA-256, as the OpenSSL backend does
+// signed as the OpenSSL backend does: ECDSA P-384 keys with SHA-384, every other key
+// with SHA-256
 static int generate_csr(tlsuv_private_key_t pk, char** pem, size_t* pemlen, ...) {
     struct applesec_priv_key* key = container_of(pk, struct applesec_priv_key, api);
     struct tlsuv_buf rdns = {0}, info = {0}, cri = {0}, alg = {0}, body = {0}, der = {0}, out = {0};
@@ -1819,7 +1833,10 @@ static int generate_csr(tlsuv_private_key_t pk, char** pem, size_t* pemlen, ...)
     if (!ok) goto done;
 
     SecKeyAlgorithm sig_alg;
-    if (key->key_type == APPLESEC_KEY_EC) {
+    if (key->key_type == APPLESEC_KEY_EC && ec_key_bits(key->key) == 384) {
+        sig_alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA384;
+        der_put_oid(&alg, "1.2.840.10045.4.3.3"); // ecdsa-with-SHA384, no parameters
+    } else if (key->key_type == APPLESEC_KEY_EC) {
         sig_alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA256;
         der_put_oid(&alg, "1.2.840.10045.4.3.2"); // ecdsa-with-SHA256, no parameters
     } else if (key->key_type == APPLESEC_KEY_RSA) {

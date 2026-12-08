@@ -1425,6 +1425,14 @@ static int parse_pkcs7_certs(tlsuv_certificate_t *chain, const char *pkcs7buf, s
 }
 
 
+// ECDSA P-384 is paired with SHA-384; every other key keeps SHA-256
+static const EVP_MD *csr_digest(EVP_PKEY *pk) {
+    if (EVP_PKEY_base_id(pk) == EVP_PKEY_EC && EVP_PKEY_bits(pk) == 384) {
+        return EVP_sha384();
+    }
+    return EVP_sha256();
+}
+
 static int generate_csr(tlsuv_private_key_t key, char **pem, size_t *pemlen, ...) {
     struct priv_key_s *privkey = (struct priv_key_s *) key;
     int ret = 0;
@@ -1456,7 +1464,7 @@ goto on_error;            \
 }}while(0)
     
     ssl_check(X509_REQ_set_pubkey(req, pk));
-    ssl_check(X509_REQ_sign(req, pk, EVP_sha256()));
+    ssl_check(X509_REQ_sign(req, pk, csr_digest(pk)));
     ssl_check(PEM_write_bio_X509_REQ(b, req));
 
     on_error:

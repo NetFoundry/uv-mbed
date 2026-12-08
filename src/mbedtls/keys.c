@@ -247,7 +247,7 @@ int gen_key(tlsuv_private_key_t *key) {
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context ctr_drbg;
     const char *pers = "gen_key";
-    mbedtls_ecp_group_id ec_curve = MBEDTLS_ECP_DP_SECP256R1;
+    mbedtls_ecp_group_id ec_curve = MBEDTLS_ECP_DP_SECP384R1;
     mbedtls_pk_type_t pk_type = MBEDTLS_PK_ECKEY;
 
     struct priv_key_s *private_key = tlsuv__calloc(1, sizeof(struct priv_key_s));

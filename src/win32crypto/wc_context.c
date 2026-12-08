@@ -415,6 +415,17 @@ static const char* get_obj_id(const char *id) {
     if (strcmp(id, "DC") == 0) return szOID_DOMAIN_COMPONENT;
     return NULL;
 }
+
+// ECDSA P-384 is paired with SHA-384; every other key keeps SHA-256
+static LPSTR csr_signature_oid(NCRYPT_KEY_HANDLE key) {
+    DWORD bits = 0, len = 0;
+    if (NCryptGetProperty(key, NCRYPT_LENGTH_PROPERTY, (PBYTE)&bits, sizeof(bits), &len, 0) == ERROR_SUCCESS &&
+        bits == 384) {
+        return (LPSTR)szOID_ECDSA_SHA384;
+    }
+    return (LPSTR)szOID_ECDSA_SHA256;
+}
+
 static int win32crypto_generate_csr(tlsuv_private_key_t pk, char **pem, size_t *pemlen, ...) {
     struct win32crypto_private_key_s *key = (struct win32crypto_private_key_s*) pk;
     CERT_RDN_ATTR attrs[8] = {};
@@ -456,7 +467,7 @@ static int win32crypto_generate_csr(tlsuv_private_key_t pk, char **pem, size_t *
     CryptExportPublicKeyInfo(key->key, 0, X509_ASN_ENCODING, pub_info, &len);
     req.SubjectPublicKeyInfo = *pub_info;
 
-    CRYPT_ALGORITHM_IDENTIFIER signer = { szOID_ECDSA_SHA256 };
+    CRYPT_ALGORITHM_IDENTIFIER signer = { csr_signature_oid(key->key) };
     BYTE *req_der = NULL;
     if (CryptSignAndEncodeCertificate(key->key, 0, X509_ASN_ENCODING,
         X509_CERT_REQUEST_TO_BE_SIGNED, &req, &signer, NULL, NULL, &len)) {

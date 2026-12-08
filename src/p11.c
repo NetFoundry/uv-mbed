@@ -166,6 +166,11 @@ int p11_gen_key(p11_context *p11, p11_key_ctx *p11_key, const char *label) {
     return -1;
 
     found:
+    // P-384 (NSA CNSA) is the curve to use, not the largest the token offers;
+    // a token that tops out below it keeps its own maximum
+    if (keytype == CKK_EC && keysize > 384) {
+        keysize = 384;
+    }
     UM_LOG(DEBG, "found key generation mechanism[%lu] for key type[%lu] size[%ld]", mech.mechanism, keytype, keysize);
 
     int ecparamslen = 0;

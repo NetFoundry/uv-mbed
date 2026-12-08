@@ -278,7 +278,7 @@ done:
 }
 
 int keychain_sign_csr(X509_REQ* req, EVP_PKEY* pkey) {
-    const EVP_MD* md = EVP_sha256();
+    const EVP_MD* md = csr_digest(pkey);
     int rc = -1;
 
     X509_ALGOR* algo = X509_ALGOR_new();
@@ -295,7 +295,8 @@ int keychain_sign_csr(X509_REQ* req, EVP_PKEY* pkey) {
 
     // RFC 5758 (ECDSA: parameters absent), RFC 8017 (RSA: parameters NULL)
     if (EVP_PKEY_id(pkey) == EVP_PKEY_EC) {
-        if (X509_ALGOR_set0(algo, OBJ_nid2obj(NID_ecdsa_with_SHA256), V_ASN1_UNDEF, NULL) != 1) goto done;
+        int nid = md == EVP_sha384() ? NID_ecdsa_with_SHA384 : NID_ecdsa_with_SHA256;
+        if (X509_ALGOR_set0(algo, OBJ_nid2obj(nid), V_ASN1_UNDEF, NULL) != 1) goto done;
     } else {
         if (X509_ALGOR_set0(algo, OBJ_nid2obj(NID_sha256WithRSAEncryption), V_ASN1_NULL, NULL) != 1) goto done;
     }

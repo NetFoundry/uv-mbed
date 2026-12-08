@@ -70,7 +70,11 @@ int keychain_sign_digest(EVP_PKEY* pkey, const EVP_MD* md, const uint8_t* digest
 int keychain_sign_digest_pss(EVP_PKEY* pkey, const EVP_MD* md, const uint8_t* digest, size_t digestlen,
                              uint8_t* sig, size_t* siglen);
 
-// Signs (SHA-256) and completes a certificate request made for a keychain key.
+// Digest a certificate request for `pkey` is signed with: SHA-384 for an ECDSA
+// P-384 key (the NSA CNSA pair), SHA-256 for every other key.
+const EVP_MD* csr_digest(EVP_PKEY* pkey);
+
+// Signs (see csr_digest()) and completes a certificate request made for a keychain key.
 int keychain_sign_csr(X509_REQ* req, EVP_PKEY* pkey);
 
 int verify_signature(EVP_PKEY* pk, enum hash_algo md, const char* data, size_t datalen, const char* sig, size_t siglen);

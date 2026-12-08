@@ -99,6 +99,10 @@ static int gen_key(keychain_key_t *key, enum keychain_key_type type, const char 
             break;
         }
     }
+    if (algo != NULL && algo != algos[0]) {
+        // algos[0] is P-384: a P-256 key is not what callers expect
+        UM_LOG(WARN, "key storage provider does not support P-384, generating key with algo[%ls]", algo);
+    }
     UM_LOG(DEBG, "generating key with algo[%ls]", algo);
     SECURITY_STATUS rc = NCryptCreatePersistedKey(provider, &h, algo, wname, 0, 0);
 

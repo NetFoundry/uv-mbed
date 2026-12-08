@@ -1126,6 +1126,14 @@ static int write_cert_pem(const struct tlsuv_certificate_s * cert, int full_chai
 }
 
 
+// ECDSA P-384 is paired with SHA-384; every other key keeps SHA-256
+static mbedtls_md_type_t csr_digest(const mbedtls_pk_context *pk) {
+    if (mbedtls_pk_get_type(pk) == MBEDTLS_PK_ECKEY && mbedtls_pk_get_bitlen(pk) == 384) {
+        return MBEDTLS_MD_SHA384;
+    }
+    return MBEDTLS_MD_SHA256;
+}
+
 static int generate_csr(tlsuv_private_key_t key, char **pem, size_t *pemlen, ...) {
     struct priv_key_s *k = (struct priv_key_s *) key;
 
@@ -1169,7 +1177,7 @@ static int generate_csr(tlsuv_private_key_t key, char **pem, size_t *pemlen, ...
     *s = '\0';
 
 
-    mbedtls_x509write_csr_set_md_alg(&csr, MBEDTLS_MD_SHA256);
+    mbedtls_x509write_csr_set_md_alg(&csr, csr_digest(pk));
     mbedtls_x509write_csr_set_key_usage(&csr, 0);
     mbedtls_x509write_csr_set_ns_cert_type(&csr, MBEDTLS_X509_NS_CERT_TYPE_SSL_CLIENT);
     mbedtls_entropy_init(&entropy);

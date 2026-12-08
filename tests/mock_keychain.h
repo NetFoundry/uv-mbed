@@ -75,7 +75,9 @@ public:
     bool add(const std::string &name, enum keychain_key_type type) {
         EVP_PKEY *pkey = EVP_PKEY_new();
         if (type == keychain_key_ec) {
-            EC_KEY *ec = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+            // P-384, as the keychains it stands in for generate (Apple; Windows when its
+            // key storage provider supports it)
+            EC_KEY *ec = EC_KEY_new_by_curve_name(NID_secp384r1);
             if (!ec || EC_KEY_generate_key(ec) != 1 || EVP_PKEY_assign_EC_KEY(pkey, ec) != 1) {
                 EC_KEY_free(ec);
                 EVP_PKEY_free(pkey);
