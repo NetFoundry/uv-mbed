@@ -181,6 +181,8 @@ iemZJfIkLzyuwra/o7WkK+hK
 )";
         REQUIRE(0 == ctx->load_key(&key, pem, strlen(pem)));
         check_key(key);
+        // an RSA key signs its CSR with RSA, not ECDSA
+        check_csr_signature(ctx, key, Oid::RsaSha256, Oid::EcdsaSha256);
     }
 
     WHEN("RSA traditional")
@@ -214,6 +216,7 @@ xXZg4bmeG+pKDj27FtV550iez1viN5pqTWYvpyp06zdi2KiaxM7mUVo=
 -----END RSA PRIVATE KEY-----)";
         REQUIRE(0 == ctx->load_key(&key, rsa, strlen(rsa)));
         check_key(key);
+        check_csr_signature(ctx, key, Oid::RsaSha256, Oid::EcdsaSha256);
     }
     WHEN("load EC key") {
         const char *pem = R"(-----BEGIN EC PRIVATE KEY-----

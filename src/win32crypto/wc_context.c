@@ -416,9 +416,17 @@ static const char* get_obj_id(const char *id) {
     return NULL;
 }
 
-// ECDSA P-384 is paired with SHA-384; every other key keeps SHA-256
+// RSA keys sign with RSA and SHA-256; ECDSA P-384 is paired with SHA-384,
+// every other EC key keeps SHA-256
 static LPSTR csr_signature_oid(NCRYPT_KEY_HANDLE key) {
-    DWORD bits = 0, len = 0;
+    DWORD len = 0;
+    WCHAR group[16] = {};
+    if (NCryptGetProperty(key, NCRYPT_ALGORITHM_GROUP_PROPERTY, (PBYTE)group, sizeof(group), &len, 0) == ERROR_SUCCESS &&
+        wcscmp(group, NCRYPT_RSA_ALGORITHM_GROUP) == 0) {
+        return (LPSTR)szOID_RSA_SHA256RSA;
+    }
+
+    DWORD bits = 0;
     if (NCryptGetProperty(key, NCRYPT_LENGTH_PROPERTY, (PBYTE)&bits, sizeof(bits), &len, 0) == ERROR_SUCCESS &&
         bits == 384) {
         return (LPSTR)szOID_ECDSA_SHA384;
