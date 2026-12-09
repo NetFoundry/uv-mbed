@@ -144,7 +144,8 @@ int tlsuv_stream_try_write(tlsuv_stream_t *clt, uv_buf_t *buf);
  * @param clt TLS stream
  * @param buf data
  * @param cb callback
- * @return 0, or error code
+ * @return 0 if the request was written or queued, [cb] will be called;
+ * an error code if it was not, [cb] will not be called
  */
 int tlsuv_stream_write(uv_write_t *req, tlsuv_stream_t *clt, uv_buf_t *buf, uv_write_cb cb);
 

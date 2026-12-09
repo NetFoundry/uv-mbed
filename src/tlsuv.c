@@ -918,7 +918,14 @@ int tlsuv_stream_write(uv_write_t *req, tlsuv_stream_t *clt, uv_buf_t *buf, uv_w
 
     TLS_LOG(TRACE, "queued write request len[%zd]", wr->buf.len);
     // make sure to re-arm IO after queuing request
-    return start_io(clt);
+    int rc = start_io(clt);
+    if (rc != 0) {
+        // an error must mean that the request is not queued and its callback will not be called
+        TAILQ_REMOVE(&clt->queue, wr, _next);
+        clt->queue_len -= 1;
+        tlsuv__free(wr);
+    }
+    return rc;
 }
 
 int tlsuv_stream_free(tlsuv_stream_t *clt) {

@@ -622,6 +622,82 @@ TEST_CASE("large/partial writes", "[stream]") {
     CHECK(successes + cancelled == w_res.results.size());
 }
 
+// an error from tlsuv_stream_write means the request was not queued: its callback is never called
+TEST_CASE("rejected write is not queued", "[stream]") {
+    tlsuv_stream_t s;
+    UvLoopTest loopTest;
+    uv_connect_t cr;
+
+    struct connect_res {
+        bool called;
+        int err;
+    } conn_res = { false, 0 };
+    cr.data = &conn_res;
+
+    struct write_res {
+        int count;
+        std::vector<int> results;
+    } w_res = {0};
+    int rejected_cb = 0;
+
+    tlsuv_stream_init(loopTest.loop, &s, testServerTLS());
+    DEFER {
+        tlsuv_stream_close(&s, (uv_close_cb) tlsuv_stream_free); // UV_EALREADY if closed below
+        loopTest.drain();
+    };
+
+    tlsuv_stream_connect(&cr, &s, TEST_SERVER, 7443, [](uv_connect_t *r, int status){
+        auto res = (connect_res*) r->data;
+        res->called = true;
+        res->err = status;
+    });
+
+    loopTest.run(UNTIL(conn_res.called));
+    REQUIRE(conn_res.err == 0);
+
+    // keep writing until one stays pending: a write that finds requests queued is queued behind them,
+    // without trying the socket (see "large/partial writes")
+    s.data = &w_res;
+    while (w_res.count == w_res.results.size() && w_res.count < MAX_WRITES) {
+        auto w = new uv_write_t;
+        w->data = malloc(MSG_SIZE);
+        auto buf = uv_buf_init((char*)w->data, MSG_SIZE);
+
+        int rc = tlsuv_stream_write(w, &s, &buf, [](uv_write_t *w, int status){
+            auto s = (tlsuv_stream_t *)w->handle;
+            auto res = (write_res*) s->data;
+            res->results.push_back(status);
+
+            free(w->data);
+            delete w;
+        });
+        REQUIRE(rc == 0);
+        w_res.count++;
+    }
+
+    if (w_res.count == w_res.results.size()) {
+        SKIP("no backpressure after " << MAX_WRITES << " MiB");
+    }
+
+    // a closing stream cannot start I/O for another write
+    tlsuv_stream_close(&s, [](uv_handle_t *h){
+        tlsuv_stream_free((tlsuv_stream_t *)h);
+    });
+
+    char byte = 'x';
+    auto buf = uv_buf_init(&byte, 1);
+    uv_write_t rejected;
+    rejected.data = &rejected_cb;
+    int rc = tlsuv_stream_write(&rejected, &s, &buf, [](uv_write_t *w, int) {
+        ++*(int *) w->data;
+    });
+    CHECK(rc != 0);
+
+    // the close cancels the writes that are queued
+    loopTest.run(UNTIL(w_res.count == w_res.results.size()));
+    CHECK(rejected_cb == 0);
+}
+
 // there is nothing to encrypt in a zero-length write, but like uv_write() it completes
 // with status 0, in order with the writes around it
 TEST_CASE("empty write", "[stream]") {
