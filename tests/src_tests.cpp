@@ -16,6 +16,7 @@
 
 #include <catch2/catch_all.hpp>
 #include "canned_server.h"
+#include "engine_fixtures.h"
 #include "fixtures.h"
 #include "http_capture.h"
 
@@ -517,4 +518,156 @@ TEST_CASE("close http client from the final body callback", "[http]") {
 
     CHECK(ctx.eof_count == 1);
     CHECK(ctx.closed);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// tls_link over an in-memory wire, with a TLS server engine as the peer: the test decides what the link's reader
+// allocates and when ciphertext arrives, and nothing depends on socket timing.
+
+// stands in for the transport below the TLS link: keeps what the link writes, and hands the link ciphertext the
+// way a socket source does (alloc from the link, fill, read callback)
+struct wire_link {
+    uv_link_t link;
+    std::string written;
+
+    static int read_start(uv_link_t *) { return 0; }
+
+    static int write(uv_link_t *l, uv_link_t *source, const uv_buf_t bufs[], unsigned int nbufs,
+                     uv_stream_t *, uv_link_write_cb cb, void *arg) {
+        auto w = (wire_link *) l;
+        for (unsigned i = 0; i < nbufs; i++) w->written.append(bufs[i].base, bufs[i].len);
+        cb(source, 0, arg);
+        return 0;
+    }
+
+    static void close(uv_link_t *, uv_link_t *source, uv_link_close_cb cb) { cb(source); }
+
+    void deliver(const std::string &data) {
+        size_t off = 0;
+        while (off < data.size()) {
+            uv_buf_t buf;
+            uv_link_propagate_alloc_cb(&link, data.size() - off, &buf);
+            REQUIRE(buf.len > 0); // a test never fills the link's whole buffer
+            size_t n = std::min<size_t>(buf.len, data.size() - off);
+            memcpy(buf.base, data.data() + off, n);
+            off += n;
+            uv_link_propagate_read_cb(&link, (ssize_t) n, &buf);
+        }
+    }
+};
+
+// the reader above the TLS link, which allocates buffers of a size it chooses (an HTTP client asks for 64K)
+struct reader_link {
+    uv_link_t link;
+    size_t buf_size = 0;
+    std::string received;
+    std::vector<ssize_t> errors;
+
+    static void alloc(uv_link_t *l, size_t, uv_buf_t *buf) {
+        size_t n = ((reader_link *) l)->buf_size;
+        *buf = uv_buf_init((char *) malloc(n), n);
+    }
+
+    static void read(uv_link_t *l, ssize_t nread, const uv_buf_t *buf) {
+        auto r = (reader_link *) l;
+        if (nread > 0) {
+            r->received.append(buf->base, nread);
+        } else if (nread < 0) {
+            r->errors.push_back(nread);
+        }
+        if (buf && buf->base) free(buf->base);
+    }
+};
+
+// When the reader's buffer fills up exactly on a TLS record boundary, the engine has nothing decrypted left
+// (it reports no more data), but the link still holds the following records as ciphertext. Nothing else is coming
+// from the transport, so the link has to read on by itself: nobody wakes it up again.
+TEST_CASE("tls link delivers the buffered records when the reader's buffer fills", "[http][engine]") {
+    // 1, 7: many small reads, a record ends on a read's end only for 1; 16384: one record per read;
+    // 16385: a read ends inside a record; 32768: two records per read, one left; 49152: everything in one read
+    auto buf_size = GENERATE(1, 7, 16384, 16385, 32768, 49152);
+    INFO("reader buffer: " << buf_size);
+
+    tls_ctx_holder srv_ctx(nullptr);
+    SKIP_UNLESS_SERVER_SUPPORTED(srv_ctx);
+    srv_ctx.set_identity();
+    tls_ctx_holder clt_ctx(test_ca);
+
+    // the server side talks to two queues; the client engine is attached to the link below
+    mem_pipe to_srv, to_clt;
+    mem_endpoint srv_ep{&to_srv, &to_clt};
+
+    engine_holder srv_eng(srv_ctx.tls->new_server_engine(srv_ctx.tls));
+    engine_holder clt_eng(clt_ctx.tls->new_engine(clt_ctx.tls, test_host));
+    REQUIRE(srv_eng.e != nullptr);
+    REQUIRE(clt_eng.e != nullptr);
+    if (clt_eng->setup_async != nullptr) {
+        // the link is woken from the engine's thread and the loop: this test drives the link by hand
+        SKIP("asynchronous TLS engine");
+    }
+
+    srv_eng->set_io(srv_eng, &srv_ep, mem_read, mem_write);
+
+    wire_link wire{};
+    uv_link_init(&wire.link, nullptr);
+    uv_link_methods_t wire_methods{};
+    wire_methods.read_start = wire_link::read_start;
+    wire_methods.write = wire_link::write;
+    wire_methods.close = wire_link::close;
+    wire.link.methods = &wire_methods;
+
+    reader_link reader{};
+    uv_link_methods_t reader_methods{};
+    reader_methods.read_start = uv_link_default_read_start;
+    reader_methods.read_stop = uv_link_default_read_stop;
+    reader_methods.write = uv_link_default_write;
+    reader_methods.close = uv_link_default_close;
+    reader_methods.alloc_cb_override = reader_link::alloc;
+    reader_methods.read_cb_override = reader_link::read;
+    uv_link_init(&reader.link, &reader_methods);
+    reader.buf_size = 16 * 1024;
+
+    tls_link_t tls{};
+    bool handshake_done = false;
+    REQUIRE(tlsuv_tls_link_init(&tls, nullptr, clt_eng, [](tls_link_t *l, int status) {
+        if (status == TLS_HS_COMPLETE) *(bool *) l->data = true;
+    }) == 0);
+    tls.data = &handshake_done; // after the init, which clears the link
+    DEFER { tlsuv_tls_link_free(&tls); };
+    uv_link_chain(&wire.link, (uv_link_t *) &tls);
+    uv_link_chain((uv_link_t *) &tls, &reader.link);
+
+    // handshake: ping-pong the two sides until the link reports it done
+    REQUIRE(uv_link_read_start(&reader.link) == 0);
+    for (int i = 0; i < MAX_ITERATIONS && !(handshake_done && srv_eng->handshake_state(srv_eng) == TLS_HS_COMPLETE); i++) {
+        to_srv.buf.insert(to_srv.buf.end(), wire.written.begin(), wire.written.end());
+        wire.written.clear();
+        srv_eng->handshake(srv_eng);
+        std::string out(to_clt.buf.begin(), to_clt.buf.end());
+        to_clt.buf.clear();
+        if (!out.empty()) wire.deliver(out);
+    }
+    REQUIRE(handshake_done);
+    REQUIRE(srv_eng->handshake_state(srv_eng) == TLS_HS_COMPLETE);
+
+    // three full records
+    std::string data;
+    for (int i = 0; i < 3 * 16384; i++) data += (char) ('a' + i % 26);
+    size_t sent = 0;
+    while (sent < data.size()) {
+        int rc = srv_eng->write(srv_eng, data.data() + sent, data.size() - sent);
+        REQUIRE(rc > 0);
+        sent += rc;
+    }
+    std::string ciphertext(to_clt.buf.begin(), to_clt.buf.end());
+    to_clt.buf.clear();
+    REQUIRE(ciphertext.size() < 64 * 1024 - 1); // the link's buffer takes it in one piece
+
+    reader.buf_size = buf_size;
+    wire.deliver(ciphertext);
+
+    CHECK(reader.received.size() == data.size());
+    // not CHECK(a == b): a mismatch would print the whole text
+    CHECK(data.compare(0, reader.received.size(), reader.received) == 0);
+    CHECK(reader.errors.empty());
 }
