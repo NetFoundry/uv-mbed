@@ -441,6 +441,37 @@ static void check_result(uv_loop_t *l, step_t *step) {
     run_next(l, step);
 }
 
+struct wait_result_s {
+    uv_timer_t timer;
+    step_t *step;
+    uint64_t deadline;
+};
+
+static void wait_result_cb(uv_timer_t *t) {
+    auto w = static_cast<wait_result_s *>(t->data);
+    step_t *step = w->step;
+    if (step->expected.result->read_data.size() < strlen(step->expected.data) && uv_now(t->loop) < w->deadline) {
+        return;
+    }
+    uv_timer_stop(t);
+    uv_close(reinterpret_cast<uv_handle_t *>(t), [](uv_handle_t *h) {
+        delete static_cast<wait_result_s *>(h->data);
+    });
+    check_result(t->loop, step);
+}
+
+// For a check that expects data: waits until the result holds as many bytes as expected instead of sleeping
+// a fixed time, which a slow machine can outlast. Gives up after 5 s, and the check then reports what is missing.
+// A check that expects nothing to have arrived still uses sleep_step, since it can only pass early.
+static void wait_result_step(uv_loop_t *l, step_t *step) {
+    auto w = new wait_result_s{};
+    w->step = step;
+    w->deadline = uv_now(l) + 5000;
+    uv_timer_init(l, &w->timer);
+    w->timer.data = w;
+    uv_timer_start(&w->timer, wait_result_cb, 10, 10);
+}
+
 static void read_alloc(uv_handle_t *handle, size_t size, uv_buf_t *buf) {
     buf->base = (char *)malloc(size);
     buf->len = size;
@@ -479,6 +510,7 @@ TEST_CASE("read start/stop", "[stream]") {
     tlsuv_stream_t s;
     test_result r(&s);
 
+    // the read counts are upper bounds: the echoes of back-to-back writes may arrive in more than one read
     step_t steps[] = {
         {
             .fn = connect_step,
@@ -489,18 +521,16 @@ TEST_CASE("read start/stop", "[stream]") {
         { .fn = sleep_step, .sleep_args = { .timeout = 100, } },
         { .fn = check_result, .expected = { .result = &r, .data = "", .count = 0, }}, // not reading yet
         { .fn = start_read_step, .write_args = { .s = &s }},
-        { .fn = sleep_step, .sleep_args = { .timeout = 100, } },
-        { .fn = check_result, .expected = { .result = &r, .data = "12", .count = 1,}}, // should read echo from two writes
+        { .fn = wait_result_step, .expected = { .result = &r, .data = "12", .count = 2,}}, // should read echo from two writes
         { .fn = stop_read_step, .write_args = {.s = &s }},
         { .fn = write_step, .write_args = { .s = &s, .data = "3",}},
         { .fn = write_step, .write_args = { .s = &s, .data = "4",}},
         { .fn = sleep_step, .sleep_args = { .timeout = 100, } },
-        { .fn = check_result, .expected = { .result = &r, .data = "12", .count = 1, }}, // not reading
+        { .fn = check_result, .expected = { .result = &r, .data = "12", .count = 2, }}, // not reading
         { .fn = start_read_step, .write_args = { .s = &s }},
         { .fn = write_step, .write_args = { .s = &s, .data = "5",}},
         { .fn = write_step, .write_args = { .s = &s, .data = "6",}},
-        { .fn = sleep_step, .sleep_args = { .timeout = 100, } },
-        { .fn = check_result, .expected = { .result = &r, .data = "123456", .count = 4,}}, // should read echo from writes 3,4,5,6
+        { .fn = wait_result_step, .expected = { .result = &r, .data = "123456", .count = 6,}}, // should read echo from writes 3,4,5,6
         { .fn = disconnect_step, .connect_args = { .s = &s } },
         { .fn = nullptr }
     };
