@@ -598,10 +598,6 @@ TEST_CASE("large/partial writes", "[stream]") {
             free(w->data);
             delete w;
         });
-        if (rc != 0) { // the request is not queued and gets no callback
-            free(w->data);
-            delete w;
-        }
         REQUIRE(rc == 0);
         w_res.count++;
     }
