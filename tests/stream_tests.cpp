@@ -547,15 +547,20 @@ TEST_CASE("large/partial writes", "[stream]") {
     REQUIRE(conn_res.err == 0);
 
 #define MSG_SIZE (1024*1024)
+#define MAX_WRITES 200
 
+    // A write that the socket takes whole completes before tlsuv_stream_write returns, and one that it cannot take
+    // stays pending. How much the sockets in between hold before that happens depends on the platform (an Android
+    // emulator takes more than 20 MiB), so keep writing until one is pending. Do not wait for it, the adb proxy
+    // on an emulator drops a connection that has been blocked for about a second.
     s.data = &w_res;
-    for (int i = 0; i < 20; i++) {
+    while (w_res.count == w_res.results.size() && w_res.count < MAX_WRITES) {
         auto w = new uv_write_t;
         w->data = malloc(MSG_SIZE);
 
         auto buf = uv_buf_init((char*)w->data, MSG_SIZE);
 
-        tlsuv_stream_write(w, &s, &buf, [](uv_write_t *w, int status){
+        int rc = tlsuv_stream_write(w, &s, &buf, [](uv_write_t *w, int status){
             auto s = (tlsuv_stream_t *)w->handle;
             auto res = (write_res*) s->data;
             res->results.push_back(status);
@@ -563,11 +568,17 @@ TEST_CASE("large/partial writes", "[stream]") {
             free(w->data);
             delete w;
         });
+        if (rc != 0) { // the request is not queued and gets no callback
+            free(w->data);
+            delete w;
+        }
+        REQUIRE(rc == 0);
         w_res.count++;
     }
 
-    // let it run to fill the 'wire'
-    loopTest.run(1);
+    if (w_res.count == w_res.results.size()) {
+        SKIP("no backpressure after " << MAX_WRITES << " MiB");
+    }
 
     tlsuv_stream_close(&s, [](uv_handle_t *h){
         tlsuv_stream_free((tlsuv_stream_t *)h);
