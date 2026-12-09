@@ -347,7 +347,8 @@ struct tls_context_s {
 
     /**
      * generate private key on a PKCS#11 token: EC, curve P-384 (or the largest curve
-     * the token supports, if that is smaller than P-384).
+     * the token supports, if that is smaller than P-384). A token that cannot generate
+     * EC keys gets an RSA key of 3072 bits (or the nearest size the token supports).
      * caller should call tls_context_api::free_key() to clear memory associated with the key
      * @param pk (out) address where tls_private_key handle will be stored.
      * @returns 0 on success, or error code
