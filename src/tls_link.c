@@ -169,8 +169,11 @@ static void tls_process_app_data(tls_link_t *tls) {
         UM_LOG(VERB, "TLS(%p) produced %zd application byte (rc=%d)", tls, read_len, rc);
 
         if (read_len > 0) {
+            size_t cap = buf.len;
             uv_link_propagate_read_cb(l, (ssize_t)read_len, &buf);
             if (tls_app_ended(tls, had_child)) return;
+            // an engine reports only decrypted bytes as pending: a full buffer may hide whole records still in ssl_in
+            if (read_len == cap) rc = TLS_MORE_AVAILABLE;
             continue;
         }
 
