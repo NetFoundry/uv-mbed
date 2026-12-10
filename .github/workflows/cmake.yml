@@ -12,93 +12,52 @@ on:
 
 jobs:
   build:
-    name: ${{ matrix.target }}-${{ matrix.tls }}${{ matrix.http == 'OFF' && '-nohttp' || '' }}
+    name: ${{ matrix.image }}
     runs-on: ${{ matrix.image }}-latest
     env:
       CI_CACHE: '${{ github.workspace }}/.ci.cache'
       VCPKG_FORCE_SYSTEM_BINARIES: 1
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
       VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/.ci.cache,readwrite'
-      VCPKG_DEFAULT_TRIPLET: ${{ matrix.target }}
 
     strategy:
       fail-fast: false
       matrix:
         include:
           - image: ubuntu
-            tls: openssl
-            target: x64-linux
-            http: ON
-          - image: ubuntu
-            tls: openssl
-            target: x64-linux
-            http: OFF
-          - image: ubuntu
-            tls: mbedtls
-            target: x64-linux
-            http: ON
-          - image: ubuntu
-            tls: boringssl
-            target: x64-linux
-            http: ON
-          # x86_64 Android emulator (hosted runners cannot run arm64 ones). The preset's
-          # CMAKE_CROSSCOMPILING_EMULATOR is .github/android/adb-run.sh, so ctest runs the tests on
-          # the emulator, like the iOS simulator entry. A native binary has no JVM: no AndroidKeyStore.
-          - image: ubuntu
-            tls: boringssl
-            target: x64-android
-            http: ON
+            targets: >-
+              [
+                {"target":"x64-linux","tls":"openssl","http":"ON"},
+                {"target":"x64-linux","tls":"openssl","http":"OFF"},
+                {"target":"x64-linux","tls":"mbedtls","http":"ON"},
+                {"target":"x64-linux","tls":"boringssl","http":"ON"}
+              ]
           - image: macOS
-            tls: openssl
-            target: arm64-osx
-            http: ON
-          - image: macOS
-            tls: mbedtls
-            target: arm64-osx
-            http: ON
-          - image: macOS
-            tls: applesec
-            target: arm64-osx
-            http: ON
-          - image: macOS
-            tls: applesec
-            target: arm64-ios-simulator
-            http: ON
+            targets: >-
+              [
+                {"target":"arm64-osx","tls":"openssl","http":"ON"},
+                {"target":"arm64-osx","tls":"mbedtls","http":"ON"},
+                {"target":"arm64-osx","tls":"applesec","http":"ON"},
+                {"target":"arm64-ios-simulator","tls":"applesec","http":"ON"}
+              ]
           - image: windows
-            tls: openssl
-            target: x64-windows-static-md
-            http: ON
-          - image: windows
-            tls: mbedtls
-            target: x64-windows-static-md
-            http: ON
-          - image: windows
-            tls: win32crypto
-            target: x64-windows-static-md
-            http: ON
-          - image: windows
-            tls: win32crypto
-            target: x86-windows-static-md
-            http: ON
-          - image: windows
-            tls: openssl
-            target: x64-mingw-static
-            http: ON
-          - image: windows
-            tls: win32crypto
-            target: x64-mingw-static
-            http: ON
-          - image: windows
-            tls: mbedtls
-            target: x64-mingw-static
-            http: ON
+            targets: >-
+              [
+                {"target":"x64-windows-static-md","tls":"openssl","http":"ON"},
+                {"target":"x64-windows-static-md","tls":"mbedtls","http":"ON"},
+                {"target":"x64-windows-static-md","tls":"win32crypto","http":"ON"},
+                {"target":"x86-windows-static-md","tls":"win32crypto","http":"ON"},
+                {"target":"x64-mingw-static","tls":"openssl","http":"ON"},
+                {"target":"x64-mingw-static","tls":"win32crypto","http":"ON"},
+                {"target":"x64-mingw-static","tls":"mbedtls","http":"ON"}
+              ]
 
     steps:
     - name: Install tools
       if: matrix.image == 'ubuntu'
-      uses: awalsh128/cache-apt-pkgs-action@latest
-      with:
-        packages: valgrind softhsm2 libc6-dbg nasm
+      run: |
+        sudo apt-get -o Acquire::Retries=3 update
+        sudo apt-get -o Acquire::Retries=3 install -y valgrind softhsm2 libc6-dbg nasm
 
     - name: Install tools
       if: matrix.image == 'macOS'
@@ -120,65 +79,38 @@ jobs:
     - name: create cache dir
       shell: bash
       run: |
-        mkdir -p ${CI_CACHE}
+        mkdir -p "${CI_CACHE}"
 
-    - name: Cache ${{ matrix.target }} deps
+    - name: Restore dependency cache
       id: cache
-      uses: actions/cache@v5
+      uses: actions/cache/restore@v5
       with:
-        save-always: true
         path: ${{ env.CI_CACHE }}
-        key: dep-${{ matrix.target }}-${{ matrix.tls }}-${{ hashFiles('./vcpkg.json') }}
+        key: dep-${{ matrix.image }}-${{ hashFiles('./vcpkg.json') }}
         restore-keys: |
-          dep-${{ matrix.target }}-${{ matrix.tls }}-
-          dep-${{ matrix.target }}-
+          dep-${{ matrix.image }}-
 
     - uses: lukka/run-vcpkg@v11
       with:
         doNotCache: false
         runVcpkgInstall: false
 
-    - name: Android NDK
-      if: matrix.target == 'x64-android'
-      # the preset and .github/android/ci-test.sh take the NDK from here
-      run: |
-        echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:?not set on this runner image}"
-        ls "${ANDROID_NDK_HOME}"
-
-    - uses: lukka/run-cmake@v10
-      name: Configure build
-      with:
-        configurePreset: ${{ matrix.target }}
-        configurePresetAdditionalArgs: "[ `-DTLSUV_TLSLIB=${{ matrix.tls }}`, `-DTLSUV_HTTP=${{ matrix.http }}`, `-DVCPKG_MANIFEST_FEATURES='http;test;${{ matrix.target != 'x64-android' && 'samples;' || '' }}${{ matrix.tls }}${{ (matrix.tls == 'mbedtls' || matrix.tls == 'applesec') && ';peer-tests' || '' }}'`, `-DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON` ]"
-
-    - name: Build
-      id: build
-      run: |
-        cmake --build build
-
     - name: Setup Golang with cache
+      id: setup-go
       uses: actions/setup-go@v6
       with:
         go-version-file: tests/test_server/go.mod
         cache-dependency-path: tests/test_server/go.sum
 
-    - name: build test server
+    - name: Android NDK
+      if: matrix.image == 'ubuntu'
+      # the preset and .github/android/ci-test.sh take the NDK from here
       run: |
-        cd ./tests/test_server
-        go build -o ${{ github.workspace }}/build/ .
-
-    - name: start test server
-      if: matrix.image != 'windows'
-      run: |
-        ${{ github.workspace }}/build/test-server -ca-key ./tests/certs/ca.key -ca ./tests/certs/ca.pem &
-
-    - name: start test server
-      if: matrix.image == 'windows'
-      run: |
-        Start-Process -FilePath ${{ github.workspace }}/build/test-server -ArgumentList "-ca-key","./tests/certs/ca.key","-ca","./tests/certs/ca.pem"
+        echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:?not set on this runner image}"
+        ls "${ANDROID_NDK_HOME}"
 
     - name: boot iOS simulator
-      if: matrix.target == 'arm64-ios-simulator'
+      if: matrix.image == 'macOS'
       run: |
         read -r dev runtime name < <(xcrun simctl list devices available -j |
               jq -r '[.devices | to_entries[] | .key as $rt | .value[]
@@ -187,27 +119,49 @@ jobs:
         echo "$(xcodebuild -version | head -1), booting simulator: $name, $runtime ($dev)"
         xcrun simctl bootstatus "$dev" -b
 
+    - name: Build and test targets
+      env:
+        TARGETS: ${{ matrix.targets }}
+        TLSUV_TEST_LOG: 7
+        # simctl spawn passes only SIMCTL_CHILD_-prefixed variables to the test
+        SIMCTL_CHILD_TLSUV_TEST_LOG: 7
+      run: python .github/ci/run-targets.py --platform "${{ matrix.image }}"
+
+    # x86_64 Android emulator (hosted runners cannot run arm64 ones). The preset's
+    # CMAKE_CROSSCOMPILING_EMULATOR is .github/android/adb-run.sh, so ctest runs the tests on
+    # the emulator, like the iOS simulator entry. A native binary has no JVM: no AndroidKeyStore.
+    - name: Configure Android build
+      if: always() && matrix.image == 'ubuntu' && steps.setup-go.outcome == 'success'
+      id: android-configure
+      shell: bash
+      run: |
+        rm -rf build/x64-android-boringssl
+        cmake --preset x64-android -B build/x64-android-boringssl \
+          -DTLSUV_TLSLIB=boringssl \
+          -DTLSUV_HTTP=ON \
+          "-DVCPKG_MANIFEST_FEATURES=http;test;boringssl" \
+          -DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON
+
+    - name: Build Android
+      if: always() && steps.android-configure.outcome == 'success'
+      id: android-build
+      shell: bash
+      run: |
+        cmake --build build/x64-android-boringssl
+
     - name: enable KVM
-      if: matrix.target == 'x64-android'
+      if: always() && steps.android-build.outcome == 'success'
+      shell: bash
       run: |
         echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
         sudo udevadm control --reload-rules
         sudo udevadm trigger --name-match=kvm
 
-    - name: Test
-      env:
-        TLSUV_TEST_LOG: 7
-        # simctl spawn passes only SIMCTL_CHILD_-prefixed variables to the test
-        SIMCTL_CHILD_TLSUV_TEST_LOG: 7
-      if: steps.build.outcome == 'success' && matrix.target != 'x64-android'
-      run: |
-        cd build
-        ctest ${{ matrix.target == 'arm64-ios-simulator' && '-C Debug' || '' }} --output-on-failure --no-compress-output -T test
-
-    - name: Test on the emulator
-      if: steps.build.outcome == 'success' && matrix.target == 'x64-android'
+    - name: Test Android on the emulator
+      if: always() && steps.android-build.outcome == 'success'
       uses: reactivecircus/android-emulator-runner@v2
       env:
+        BUILD_DIR: build/x64-android-boringssl
         # adb-run.sh forwards it to the device
         TLSUV_TEST_LOG: 7
       with:
@@ -216,24 +170,26 @@ jobs:
         disable-animations: true
         script: ./.github/android/ci-test.sh
 
-    - name: Memory Check
-      if: steps.build.outcome == 'success' && matrix.image == 'ubuntu' && matrix.target != 'x64-android'
-      env:
-        TLSUV_TEST_LOG: 7
-      run: |
-        cd build
-        ctest --output-on-failure --no-compress-output -T memcheck
-
     - name: upload test summary
       if: always()
       uses: mikepenz/action-junit-report@v6
       with:
         detailed_summary: 'true'
         report_paths: ${{ github.workspace }}/build/**/TEST-*.xml
+        module_reports: '^build/([^/]+)/'
 
     - name: upload test report
       if: always()
       uses: actions/upload-artifact@v7
       with:
-        name: ${{ matrix.target }}-${{ matrix.tls }}${{ matrix.http == 'OFF' && '-nohttp' || '' }}-TestReport
-        path: ${{ github.workspace }}/build/Testing/
+        name: ${{ matrix.image }}-TestReport
+        path: |
+          ${{ github.workspace }}/build/**/Testing/
+          ${{ github.workspace }}/build/**/TEST-*.xml
+
+    - name: Save dependency cache
+      if: always() && steps.cache.outputs.cache-primary-key != ''
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ env.CI_CACHE }}
+        key: ${{ steps.cache.outputs.cache-primary-key }}

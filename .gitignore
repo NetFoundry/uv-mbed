@@ -69,6 +69,10 @@ build
 ## CI cache
 .ci.cache/
 
+# Python cache
+__pycache__/
+*.py[cod]
+
 # clangd cache
 .cache/clangd/
 

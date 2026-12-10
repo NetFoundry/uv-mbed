@@ -7,7 +7,7 @@
 #     -DCMAKE_CROSSCOMPILING_EMULATOR=<repository>/.github/android/adb-run.sh and
 #     -DTLSUV_TEST_CERTS_DIR=/data/local/tmp/tlsuv/certs
 #   - ANDROID_NDK_HOME (the C++ runtime comes from it)
-#   - the Go test server running on the host (tests/test_server, see cmake.yml), it is not started here
+#   - CTest manages the Go test server on the host; this script sets up adb reverse before ctest starts it
 set -eu
 
 cd "$(dirname "$0")/../.."
