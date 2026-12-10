@@ -142,10 +142,27 @@ if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
             COMMAND codesign -f -s - $<TARGET_BUNDLE_DIR:all_tests>)
 endif ()
 
-add_custom_target(test-server
-        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test_server
-        COMMAND go run ./test-server.go -ca ../certs/ca.pem -ca-key ../certs/ca.key
+find_program(GO_EXECUTABLE go REQUIRED)
+set(TEST_SERVER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/test_server)
+set(TEST_SERVER_BINARY ${CMAKE_CURRENT_BINARY_DIR}/test-server-bin${CMAKE_EXECUTABLE_SUFFIX})
+set(TEST_SERVER_PID_FILE ${CMAKE_CURRENT_BINARY_DIR}/test-server.pid)
+set(TEST_SERVER_LOG_FILE ${CMAKE_CURRENT_BINARY_DIR}/test-server.log)
 
+add_custom_command(
+        OUTPUT ${TEST_SERVER_BINARY}
+        COMMAND ${CMAKE_COMMAND} -E env GOWORK=off ${GO_EXECUTABLE} build -o ${TEST_SERVER_BINARY} .
+        WORKING_DIRECTORY ${TEST_SERVER_DIR}
+        DEPENDS ${TEST_SERVER_DIR}/test-server.go ${TEST_SERVER_DIR}/go.mod ${TEST_SERVER_DIR}/go.sum
+        COMMENT "Building the Go test server"
+)
+add_custom_target(test-server-build DEPENDS ${TEST_SERVER_BINARY})
+add_dependencies(all_tests test-server-build)
+
+# Keep the manual target for developers who prefer to run the server themselves.
+add_custom_target(test-server
+        COMMAND ${TEST_SERVER_BINARY} -ca ${CMAKE_CURRENT_SOURCE_DIR}/certs/ca.pem -ca-key ${CMAKE_CURRENT_SOURCE_DIR}/certs/ca.key
+        DEPENDS ${TEST_SERVER_BINARY}
+        USES_TERMINAL
 )
 
 add_custom_target(run-tests
@@ -186,4 +203,31 @@ if (TLSUV_HTTP)
     mk_test(http)
     mk_test(websocket)
 endif (TLSUV_HTTP)
+
+# The original add_test() form keeps these host-side fixtures available when a
+# multi-config CTest invocation does not select a configuration with -C.
+add_test(test_server_start
+        ${TEST_SERVER_BINARY}
+        -background
+        -pid-file ${TEST_SERVER_PID_FILE}
+        -log-file ${TEST_SERVER_LOG_FILE}
+        -ca ${CMAKE_CURRENT_SOURCE_DIR}/certs/ca.pem
+        -ca-key ${CMAKE_CURRENT_SOURCE_DIR}/certs/ca.key
+)
+set_tests_properties(test_server_start PROPERTIES
+        FIXTURES_SETUP local_test_server
+        TIMEOUT 30
+)
+add_test(test_server_stop
+        ${TEST_SERVER_BINARY} -stop -pid-file ${TEST_SERVER_PID_FILE}
+)
+set_tests_properties(test_server_stop PROPERTIES
+        FIXTURES_CLEANUP local_test_server
+        TIMEOUT 15
+)
+set(server_dependent_tests connector_tests stream_tests)
+if (TLSUV_HTTP)
+    list(APPEND server_dependent_tests http_tests websocket_tests)
+endif ()
+set_tests_properties(${server_dependent_tests} PROPERTIES FIXTURES_REQUIRED local_test_server)
 

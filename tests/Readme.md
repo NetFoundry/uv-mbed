@@ -1,8 +1,6 @@
-Running TLSUV test
+Running TLSUV tests
 -------
-We use custom test server to test various use cases (working golang installation is required).
-The test server opens the following endpoints:
-
+A working Go installation is required. CTest automatically starts the test server for suites that need it and stops it afterwards. The server opens the following endpoints:
 
 | port | description                                              |
 |------|----------------------------------------------------------|
@@ -10,12 +8,15 @@ The test server opens the following endpoints:
 | 8443 | HTTPS test endpoint (httpbin API)                        |
 | 9443 | client auth endpoint: checks supplied client certificate |
 | 7443 | TLS echo server                                          |
+| 13128 | HTTP proxy                                              |
 
-
-Start test server:
+Build and run the tests:
 ```console
-cd ./tests/test_server
-go run ./test-server.go -ca-key ../certs/server.key -ca ../certs/server.crt
+cmake --build build --target all_tests
+ctest --test-dir build --output-on-failure
 ```
 
-now you're ready to run tests
+To run the server in the foreground for manual testing:
+```console
+cmake --build build --target test-server
+```

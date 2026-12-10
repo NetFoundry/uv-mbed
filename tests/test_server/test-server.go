@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"flag"
 	"fmt"
 	"github.com/coder/websocket"
@@ -18,8 +19,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -159,14 +162,7 @@ func runEchoServer(port int) chan error {
 
 var serverCert tls.Certificate
 
-func init() {
-	var ca string
-	var caKey string
-
-	flag.StringVar(&ca, "ca", "", "CA certificate")
-	flag.StringVar(&caKey, "ca-key", "", "CA private key")
-	flag.Parse()
-
+func loadServerCert(ca string, caKey string) {
 	caCert, err := tls.LoadX509KeyPair(ca, caKey)
 	if err != nil {
 		panic(err)
@@ -218,6 +214,29 @@ func runProxy(port int) chan error {
 }
 
 func main() {
+	ca := flag.String("ca", "", "CA certificate")
+	caKey := flag.String("ca-key", "", "CA private key")
+	background := flag.Bool("background", false, "run in the background and return once the server is ready")
+	pidFile := flag.String("pid-file", "", "background server PID file")
+	logFile := flag.String("log-file", "", "background server log file (default: PID file plus .log)")
+	stop := flag.Bool("stop", false, "stop the background server identified by -pid-file")
+	flag.Parse()
+
+	if *stop {
+		if err := stopServer(*pidFile); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *background {
+		if err := startBackground(*pidFile, *logFile, *ca, *caKey); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	loadServerCert(*ca, *caKey)
+
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 
@@ -243,4 +262,145 @@ func main() {
 	if err != nil {
 		fmt.Println(err)
 	}
+}
+
+var serverPorts = []string{"8080", "8443", "9443", "7443", "13128"}
+
+func startBackground(pidFile string, logFile string, ca string, caKey string) error {
+	if pidFile == "" {
+		return errors.New("-background requires -pid-file")
+	}
+	if logFile == "" {
+		logFile = pidFile + ".log"
+	}
+
+	// Clean up a server left behind by an interrupted CTest run.
+	if _, err := os.Stat(pidFile); err == nil {
+		if err := stopServer(pidFile); err != nil {
+			return fmt.Errorf("clean up previous server: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	logOutput, err := os.OpenFile(logFile, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer logOutput.Close()
+
+	cmd := exec.Command(executable, "-ca", ca, "-ca-key", caKey)
+	cmd.Stdout = logOutput
+	cmd.Stderr = logOutput
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	process := cmd.Process
+	pid := process.Pid
+	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(pid)), 0o644); err != nil {
+		_ = process.Kill()
+		_ = process.Release()
+		return err
+	}
+
+	if err := waitForPorts(15 * time.Second); err != nil {
+		_ = process.Kill()
+		_ = process.Release()
+		_ = os.Remove(pidFile)
+		return fmt.Errorf("start test server: %w\n%s", err, readLogTail(logFile))
+	}
+	if err := process.Release(); err != nil {
+		return err
+	}
+	fmt.Printf("test server running with PID %d\n", pid)
+	return nil
+}
+
+func stopServer(pidFile string) error {
+	if pidFile == "" {
+		return errors.New("-stop requires -pid-file")
+	}
+	contents, err := os.ReadFile(pidFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(contents)))
+	if err != nil {
+		return fmt.Errorf("read %s: %w", pidFile, err)
+	}
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	_ = process.Kill()
+	_ = process.Release()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if portsClosed() {
+			if err := os.Remove(pidFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			fmt.Printf("test server %d stopped\n", pid)
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("test server %d still has open ports", pid)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func waitForPorts(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if portsOpen() {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errors.New("timed out waiting for ports " + strings.Join(serverPorts, ", "))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func portsOpen() bool {
+	for _, port := range serverPorts {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", port), 200*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+	}
+	return true
+}
+
+func portsClosed() bool {
+	for _, port := range serverPorts {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", port), 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return false
+		}
+	}
+	return true
+}
+
+func readLogTail(path string) string {
+	contents, err := os.ReadFile(path)
+	if err != nil || len(contents) == 0 {
+		return ""
+	}
+	const maxTail = 4000
+	if len(contents) > maxTail {
+		contents = contents[len(contents)-maxTail:]
+	}
+	return string(contents)
 }

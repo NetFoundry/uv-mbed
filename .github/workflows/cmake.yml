@@ -96,9 +96,9 @@ jobs:
     steps:
     - name: Install tools
       if: matrix.image == 'ubuntu'
-      uses: awalsh128/cache-apt-pkgs-action@latest
-      with:
-        packages: valgrind softhsm2 libc6-dbg nasm
+      run: |
+        sudo apt-get -o Acquire::Retries=3 update
+        sudo apt-get -o Acquire::Retries=3 install -y valgrind softhsm2 libc6-dbg nasm
 
     - name: Install tools
       if: matrix.image == 'macOS'
@@ -138,6 +138,12 @@ jobs:
         doNotCache: false
         runVcpkgInstall: false
 
+    - name: Setup Golang with cache
+      uses: actions/setup-go@v6
+      with:
+        go-version-file: tests/test_server/go.mod
+        cache-dependency-path: tests/test_server/go.sum
+
     - name: Android NDK
       if: matrix.target == 'x64-android'
       # the preset and .github/android/ci-test.sh take the NDK from here
@@ -155,27 +161,6 @@ jobs:
       id: build
       run: |
         cmake --build build
-
-    - name: Setup Golang with cache
-      uses: actions/setup-go@v6
-      with:
-        go-version-file: tests/test_server/go.mod
-        cache-dependency-path: tests/test_server/go.sum
-
-    - name: build test server
-      run: |
-        cd ./tests/test_server
-        go build -o ${{ github.workspace }}/build/ .
-
-    - name: start test server
-      if: matrix.image != 'windows'
-      run: |
-        ${{ github.workspace }}/build/test-server -ca-key ./tests/certs/ca.key -ca ./tests/certs/ca.pem &
-
-    - name: start test server
-      if: matrix.image == 'windows'
-      run: |
-        Start-Process -FilePath ${{ github.workspace }}/build/test-server -ArgumentList "-ca-key","./tests/certs/ca.key","-ca","./tests/certs/ca.pem"
 
     - name: boot iOS simulator
       if: matrix.target == 'arm64-ios-simulator'
