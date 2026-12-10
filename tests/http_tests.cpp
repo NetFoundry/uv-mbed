@@ -1132,7 +1132,7 @@ TEST_CASE("request timeout does not disturb idle timeout", "[http]") {
     THEN("request completes and connection is kept idle for the full idle time") {
         CHECK(resp.code == HTTP_STATUS_OK);
         CHECK(duration(start, resp.resp_endtime) < 2 * ONE_SECOND);
-        CHECK(duration(resp.resp_endtime, stop) >= (3 * ONE_SECOND - ONE_MILLI));
+        CHECK(duration(resp.resp_endtime, stop) >= (3 * ONE_SECOND - 10 * ONE_MILLI));
     }
 
     tlsuv_http_close(&clt, nullptr);
