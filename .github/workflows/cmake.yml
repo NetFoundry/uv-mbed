@@ -170,6 +170,22 @@ jobs:
         disable-animations: true
         script: ./.github/android/ci-test.sh
 
+    # a test that segfaults leaves only "SIGSEGV" in the log (Catch2 re-raises the signal);
+    # ReportCrash writes the faulting thread's backtrace to DiagnosticReports. The runner
+    # is ephemeral, so every report there comes from this job.
+    - name: collect macOS crash reports
+      if: always() && matrix.image == 'macOS'
+      shell: bash
+      run: |
+        mkdir -p crash-reports
+        sleep 5 # ReportCrash writes the report some seconds after the crash
+        for d in ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports; do
+          if [ -d "$d" ]; then
+            find "$d" -maxdepth 1 \( -name '*.ips' -o -name '*.crash' \) -exec cp {} crash-reports/ \;
+          fi
+        done
+        ls -l crash-reports
+
     - name: upload test summary
       if: always()
       uses: mikepenz/action-junit-report@v6
@@ -186,6 +202,7 @@ jobs:
         path: |
           ${{ github.workspace }}/build/**/Testing/
           ${{ github.workspace }}/build/**/TEST-*.xml
+          ${{ github.workspace }}/crash-reports/
 
     - name: Save dependency cache
       if: always() && steps.cache.outputs.cache-primary-key != ''
