@@ -806,3 +806,68 @@ TEST_CASE("minimum TLS version", "[engine][server]") {
 
     CHECK(handshake_succeeds(clt.tls, srv.tls));
 }
+
+#if defined(TEST_applesec)
+// A client io that holds back what the server sent and, once released, fails when nothing is left to read
+struct gated_client_io {
+    mem_endpoint ep; // first: the context of the in-memory transport functions
+    bool hold = true;
+    bool fail_when_empty = false;
+};
+
+static ssize_t gated_read(io_ctx c, char *out, size_t len) {
+    auto *io = static_cast<gated_client_io *>(c);
+    if (io->hold) return TLS_AGAIN;
+    ssize_t n = mem_read(&io->ep, out, len);
+    return (n == TLS_AGAIN && io->fail_when_empty) ? TLS_ERR : n;
+}
+
+static ssize_t gated_write(io_ctx c, const char *in, size_t len) {
+    return mem_write(&static_cast<gated_client_io *>(c)->ep, in, len);
+}
+
+// The transport fails right after the server's whole flight was read: Network.framework has everything it needs
+// to complete the handshake, and does (the engine cannot tell it about the failure). The owner has been told
+// the handshake failed by then, so it must stay failed.
+TEST_CASE("client engine: a failed handshake stays failed when NW completes it", "[engine][server]") {
+    tls_ctx_holder srv(nullptr);
+    SKIP_UNLESS_SERVER_SUPPORTED(srv);
+    srv.set_identity();
+    tls_ctx_holder clt(test_ca);
+
+    engine_holder srv_eng(srv.tls->new_server_engine(srv.tls));
+    engine_holder clt_eng(clt.tls->new_engine(clt.tls, test_host));
+    REQUIRE(srv_eng.e != nullptr);
+    REQUIRE(clt_eng.e != nullptr);
+
+    mem_transport t;
+    gated_client_io io{t.clt_ep};
+    srv_eng->set_io(srv_eng, &t.srv_ep, mem_read, mem_write);
+    clt_eng->set_io(clt_eng, &io, gated_read, gated_write);
+
+    // the server answers the ClientHello; the client does not read the answer yet
+    size_t flight = 0;
+    int stable = 0;
+    for (int i = 0; i < 5000 && stable < 100; i++) {
+        clt_eng->handshake(clt_eng);
+        srv_eng->handshake(srv_eng);
+        size_t n = t.s2c.buf.size();
+        stable = (n > 0 && n == flight) ? stable + 1 : 0;
+        flight = n;
+        uv_sleep(1);
+    }
+    REQUIRE(stable >= 100);
+
+    io.hold = false;
+    io.fail_when_empty = true;
+    REQUIRE(clt_eng->handshake(clt_eng) == TLS_HS_ERROR);
+
+    // NW completes the handshake within milliseconds if it is let
+    bool changed = false;
+    for (int i = 0; i < 500 && !changed; i++) {
+        changed = clt_eng->handshake_state(clt_eng) != TLS_HS_ERROR;
+        uv_sleep(1);
+    }
+    CHECK_FALSE(changed);
+}
+#endif

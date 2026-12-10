@@ -432,6 +432,64 @@ TEST_CASE("listener: no server certificate", "[listener][server]") {
     CHECK(c.conn_status != 0);
 }
 
+// A plain TCP peer that reads what the client sends first (its ClientHello) and then closes the connection cleanly,
+// without a TLS reply. The client's handshake has to fail: waiting for the reply would never end.
+TEST_CASE("stream: handshake fails when the peer closes after the ClientHello", "[server]") {
+    UvLoopTest t;
+    auto *srv = (uv_tcp_t *) malloc(sizeof(uv_tcp_t));
+    REQUIRE(uv_tcp_init(t.loop, srv) == 0);
+    sockaddr_in addr{};
+    REQUIRE(uv_ip4_addr("127.0.0.1", 0, &addr) == 0);
+    REQUIRE(uv_tcp_bind(srv, (sockaddr *) &addr, 0) == 0);
+    sockaddr_in bound{};
+    int len = sizeof(bound);
+    REQUIRE(uv_tcp_getsockname(srv, (sockaddr *) &bound, &len) == 0);
+    REQUIRE(uv_listen((uv_stream_t *) srv, 4, [](uv_stream_t *s, int status) {
+        if (status != 0) return;
+        auto *conn = (uv_tcp_t *) malloc(sizeof(uv_tcp_t));
+        uv_tcp_init(s->loop, conn);
+        if (uv_accept(s, (uv_stream_t *) conn) != 0) {
+            uv_close((uv_handle_t *) conn, [](uv_handle_t *h) { free(h); });
+            return;
+        }
+        uv_read_start((uv_stream_t *) conn, alloc_buf, [](uv_stream_t *c, ssize_t n, const uv_buf_t *b) {
+            free(b->base);
+            if (n != 0 && !uv_is_closing((uv_handle_t *) c)) {
+                uv_close((uv_handle_t *) c, [](uv_handle_t *h) { free(h); });
+            }
+        });
+    }) == 0);
+
+    // counts loop iterations: while the client waits for the end of the handshake the closed socket must not
+    // wake the loop again and again (kqueue and epoll report the EOF for as long as it is polled)
+    struct iterations_t {
+        uv_prepare_t h;
+        int count = 0;
+    } iterations;
+    REQUIRE(uv_prepare_init(t.loop, &iterations.h) == 0);
+    iterations.h.data = &iterations;
+    REQUIRE(uv_prepare_start(&iterations.h, [](uv_prepare_t *p) { ((iterations_t *) p->data)->count++; }) == 0);
+
+    ctx_holder cc(l_ca, false);
+    client c(t.loop, cc.tls);
+    DEFER {
+        c.close();
+        uv_close((uv_handle_t *) &iterations.h, nullptr);
+        // whatever the peer still has open (the test failed before it closed it)
+        uv_walk(t.loop, [](uv_handle_t *h, void *) {
+            if (h->type == UV_TCP && !uv_is_closing(h)) uv_close(h, [](uv_handle_t *h) { free(h); });
+        }, nullptr);
+        t.drain();
+    };
+
+    c.connect(ntohs(bound.sin_port));
+    t.run(WHILE(c.conn_status == 1000));
+    CHECK(c.conn_status != 1000); // the connect callback ran
+    CHECK(c.conn_status != 0);
+    INFO("loop iterations until the connect callback ran: " << iterations.count);
+    CHECK(iterations.count < 1000); // a handful without the spin, tens of thousands with it
+}
+
 TEST_CASE("listener: handshake failure leaves stream closable", "[listener][server]") {
     srv_fixture f;
     SKIP_UNLESS_SERVER(f.srv_ctx);

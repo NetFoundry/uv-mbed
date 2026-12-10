@@ -50,6 +50,9 @@ static int engine_flush(tlsuv_engine_t self);
 // normally takes about a millisecond; this only bounds NW neither connecting nor
 // failing
 #define ACCEPT_TIMEOUT_NS (1 * NSEC_PER_SEC)
+// how long NW has to finish a handshake from the records already forwarded to it
+// once the peer has closed the connection; after that the handshake is failed
+#define PEER_CLOSED_GRACE_NS (1 * NSEC_PER_SEC)
 
 struct applesec_engine_s;
 static void set_error(struct applesec_engine_s *e, CFErrorRef err);
@@ -132,6 +135,8 @@ struct applesec_engine_s {
     int sock;
     // peer closed its side; EOF has been passed on to NW
     bool read_eof;
+    // the peer closed during the handshake and the timer that fails it is running
+    bool hs_peer_closed;
     // NW finished writing; shut down the peer socket once outbound_buf is flushed.
     // guarded by outbound_mutex
     bool shutdown_pending;
@@ -688,13 +693,19 @@ static void set_connection_handler(struct applesec_engine_s *e, nw_connection_t 
             atomic_compare_exchange_strong(&e->hs_state, &expected, TLS_HS_CONTINUE);
             break;
         }
-        case nw_connection_state_ready:
+        case nw_connection_state_ready: {
             // before hs_state: the owner reads these once it sees the handshake complete
             capture_session(e, conn);
-            e->hs_state = TLS_HS_COMPLETE;
-            UM_LOG(DEBG, "Handshake completed successfully!");
-            wake(e);
+            // a handshake the owner was told has failed (the peer's socket broke while NW had the whole flight)
+            // stays failed, like in the `preparing` case
+            tls_handshake_state hs = e->hs_state;
+            while (hs != TLS_HS_ERROR && !atomic_compare_exchange_weak(&e->hs_state, &hs, TLS_HS_COMPLETE)) {}
+            if (hs != TLS_HS_ERROR) {
+                UM_LOG(DEBG, "Handshake completed successfully!");
+                wake(e);
+            }
             break;
+        }
         case nw_connection_state_failed:
             UM_LOG(DEBG, "Connection failed");
             break;
@@ -903,6 +914,25 @@ static void release_listener(struct applesec_engine_s *e) {
     }
 }
 
+// The peer closed the connection before the handshake completed. Closing the relay does not make NW
+// fail the handshake, it keeps waiting for the peer, so fail it here unless the records already
+// forwarded to NW complete it within PEER_CLOSED_GRACE_NS. Owner thread.
+static void handshake_peer_closed(struct applesec_engine_s *e) {
+    if (e->hs_peer_closed) {
+        return;
+    }
+    e->hs_peer_closed = true;
+    engine_retain(e); // for the timer
+    uint32_t gen = e->conn_gen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, PEER_CLOSED_GRACE_NS), e->queue, ^{
+        if (is_current(e, gen) && e->hs_state != TLS_HS_COMPLETE) {
+            UM_LOG(DEBG, "peer closed the connection during the handshake");
+            handshake_failed(e, describe_error(errSSLClosedNoNotify, "peer closed the connection during the handshake"));
+        }
+        engine_release(e);
+    });
+}
+
 static tls_handshake_state engine_handshake(tlsuv_engine_t self) {
     struct applesec_engine_s *e = (struct applesec_engine_s *) self;
     assert(e->read_f != NULL);
@@ -930,7 +960,13 @@ static tls_handshake_state engine_handshake(tlsuv_engine_t self) {
 
     // until the relay exists, leave peer ciphertext in the socket / inbound_buf
     if (e->session == SESSION_RELAYING) {
-        forward_inbound(e);
+        int rc = forward_inbound(e);
+        if (rc == TLS_ERR) {
+            // the peer's socket failed (e.g. reset): NW is not told, it would wait for the peer forever
+            e->hs_state = TLS_HS_ERROR;
+        } else if (rc == TLS_EOF) {
+            handshake_peer_closed(e);
+        }
     }
 
     return e->hs_state;
@@ -1323,6 +1359,7 @@ static int engine_reset(tlsuv_engine_t self) {
     // loop-thread state
     e->inbound_len = 0;
     e->read_eof = false;
+    e->hs_peer_closed = false;
     e->nw_pending = 0;
     e->write_blocked = false;
     e->nw_inbound = 0;
