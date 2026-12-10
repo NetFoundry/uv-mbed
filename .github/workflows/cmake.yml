@@ -176,7 +176,7 @@ jobs:
       with:
         detailed_summary: 'true'
         report_paths: ${{ github.workspace }}/build/**/TEST-*.xml
-        module_reports: '.*/build/([^/]+)/.*'
+        module_reports: '^build/([^/]+)/'
 
     - name: upload test report
       if: always()
