@@ -441,6 +441,37 @@ static void check_result(uv_loop_t *l, step_t *step) {
     run_next(l, step);
 }
 
+struct wait_result_s {
+    uv_timer_t timer;
+    step_t *step;
+    uint64_t deadline;
+};
+
+static void wait_result_cb(uv_timer_t *t) {
+    auto w = static_cast<wait_result_s *>(t->data);
+    step_t *step = w->step;
+    if (step->expected.result->read_data.size() < strlen(step->expected.data) && uv_now(t->loop) < w->deadline) {
+        return;
+    }
+    uv_timer_stop(t);
+    uv_close(reinterpret_cast<uv_handle_t *>(t), [](uv_handle_t *h) {
+        delete static_cast<wait_result_s *>(h->data);
+    });
+    check_result(t->loop, step);
+}
+
+// For a check that expects data: waits until the result holds as many bytes as expected instead of sleeping
+// a fixed time, which a slow machine can outlast. Gives up after 5 s, and the check then reports what is missing.
+// A check that expects nothing to have arrived still uses sleep_step, since it can only pass early.
+static void wait_result_step(uv_loop_t *l, step_t *step) {
+    auto w = new wait_result_s{};
+    w->step = step;
+    w->deadline = uv_now(l) + 5000;
+    uv_timer_init(l, &w->timer);
+    w->timer.data = w;
+    uv_timer_start(&w->timer, wait_result_cb, 10, 10);
+}
+
 static void read_alloc(uv_handle_t *handle, size_t size, uv_buf_t *buf) {
     buf->base = (char *)malloc(size);
     buf->len = size;
@@ -479,6 +510,7 @@ TEST_CASE("read start/stop", "[stream]") {
     tlsuv_stream_t s;
     test_result r(&s);
 
+    // the read counts are upper bounds: the echoes of back-to-back writes may arrive in more than one read
     step_t steps[] = {
         {
             .fn = connect_step,
@@ -489,18 +521,16 @@ TEST_CASE("read start/stop", "[stream]") {
         { .fn = sleep_step, .sleep_args = { .timeout = 100, } },
         { .fn = check_result, .expected = { .result = &r, .data = "", .count = 0, }}, // not reading yet
         { .fn = start_read_step, .write_args = { .s = &s }},
-        { .fn = sleep_step, .sleep_args = { .timeout = 100, } },
-        { .fn = check_result, .expected = { .result = &r, .data = "12", .count = 1,}}, // should read echo from two writes
+        { .fn = wait_result_step, .expected = { .result = &r, .data = "12", .count = 2,}}, // should read echo from two writes
         { .fn = stop_read_step, .write_args = {.s = &s }},
         { .fn = write_step, .write_args = { .s = &s, .data = "3",}},
         { .fn = write_step, .write_args = { .s = &s, .data = "4",}},
         { .fn = sleep_step, .sleep_args = { .timeout = 100, } },
-        { .fn = check_result, .expected = { .result = &r, .data = "12", .count = 1, }}, // not reading
+        { .fn = check_result, .expected = { .result = &r, .data = "12", .count = 2, }}, // not reading
         { .fn = start_read_step, .write_args = { .s = &s }},
         { .fn = write_step, .write_args = { .s = &s, .data = "5",}},
         { .fn = write_step, .write_args = { .s = &s, .data = "6",}},
-        { .fn = sleep_step, .sleep_args = { .timeout = 100, } },
-        { .fn = check_result, .expected = { .result = &r, .data = "123456", .count = 4,}}, // should read echo from writes 3,4,5,6
+        { .fn = wait_result_step, .expected = { .result = &r, .data = "123456", .count = 6,}}, // should read echo from writes 3,4,5,6
         { .fn = disconnect_step, .connect_args = { .s = &s } },
         { .fn = nullptr }
     };
@@ -547,15 +577,20 @@ TEST_CASE("large/partial writes", "[stream]") {
     REQUIRE(conn_res.err == 0);
 
 #define MSG_SIZE (1024*1024)
+#define MAX_WRITES 200
 
+    // A write that the socket takes whole completes before tlsuv_stream_write returns, and one that it cannot take
+    // stays pending. How much the sockets in between hold before that happens depends on the platform (an Android
+    // emulator takes more than 20 MiB), so keep writing until one is pending. Do not wait for it, the adb proxy
+    // on an emulator drops a connection that has been blocked for about a second.
     s.data = &w_res;
-    for (int i = 0; i < 20; i++) {
+    while (w_res.count == w_res.results.size() && w_res.count < MAX_WRITES) {
         auto w = new uv_write_t;
         w->data = malloc(MSG_SIZE);
 
         auto buf = uv_buf_init((char*)w->data, MSG_SIZE);
 
-        tlsuv_stream_write(w, &s, &buf, [](uv_write_t *w, int status){
+        int rc = tlsuv_stream_write(w, &s, &buf, [](uv_write_t *w, int status){
             auto s = (tlsuv_stream_t *)w->handle;
             auto res = (write_res*) s->data;
             res->results.push_back(status);
@@ -563,11 +598,13 @@ TEST_CASE("large/partial writes", "[stream]") {
             free(w->data);
             delete w;
         });
+        REQUIRE(rc == 0);
         w_res.count++;
     }
 
-    // let it run to fill the 'wire'
-    loopTest.run(1);
+    if (w_res.count == w_res.results.size()) {
+        SKIP("no backpressure after " << MAX_WRITES << " MiB");
+    }
 
     tlsuv_stream_close(&s, [](uv_handle_t *h){
         tlsuv_stream_free((tlsuv_stream_t *)h);
@@ -583,6 +620,82 @@ TEST_CASE("large/partial writes", "[stream]") {
     INFO("success=" << successes << ", cancelled=" << cancelled);
     CHECK(cancelled > 0);
     CHECK(successes + cancelled == w_res.results.size());
+}
+
+// an error from tlsuv_stream_write means the request was not queued: its callback is never called
+TEST_CASE("rejected write is not queued", "[stream]") {
+    tlsuv_stream_t s;
+    UvLoopTest loopTest;
+    uv_connect_t cr;
+
+    struct connect_res {
+        bool called;
+        int err;
+    } conn_res = { false, 0 };
+    cr.data = &conn_res;
+
+    struct write_res {
+        int count;
+        std::vector<int> results;
+    } w_res = {0};
+    int rejected_cb = 0;
+
+    tlsuv_stream_init(loopTest.loop, &s, testServerTLS());
+    DEFER {
+        tlsuv_stream_close(&s, (uv_close_cb) tlsuv_stream_free); // UV_EALREADY if closed below
+        loopTest.drain();
+    };
+
+    tlsuv_stream_connect(&cr, &s, TEST_SERVER, 7443, [](uv_connect_t *r, int status){
+        auto res = (connect_res*) r->data;
+        res->called = true;
+        res->err = status;
+    });
+
+    loopTest.run(UNTIL(conn_res.called));
+    REQUIRE(conn_res.err == 0);
+
+    // keep writing until one stays pending: a write that finds requests queued is queued behind them,
+    // without trying the socket (see "large/partial writes")
+    s.data = &w_res;
+    while (w_res.count == w_res.results.size() && w_res.count < MAX_WRITES) {
+        auto w = new uv_write_t;
+        w->data = malloc(MSG_SIZE);
+        auto buf = uv_buf_init((char*)w->data, MSG_SIZE);
+
+        int rc = tlsuv_stream_write(w, &s, &buf, [](uv_write_t *w, int status){
+            auto s = (tlsuv_stream_t *)w->handle;
+            auto res = (write_res*) s->data;
+            res->results.push_back(status);
+
+            free(w->data);
+            delete w;
+        });
+        REQUIRE(rc == 0);
+        w_res.count++;
+    }
+
+    if (w_res.count == w_res.results.size()) {
+        SKIP("no backpressure after " << MAX_WRITES << " MiB");
+    }
+
+    // a closing stream cannot start I/O for another write
+    tlsuv_stream_close(&s, [](uv_handle_t *h){
+        tlsuv_stream_free((tlsuv_stream_t *)h);
+    });
+
+    char byte = 'x';
+    auto buf = uv_buf_init(&byte, 1);
+    uv_write_t rejected;
+    rejected.data = &rejected_cb;
+    int rc = tlsuv_stream_write(&rejected, &s, &buf, [](uv_write_t *w, int) {
+        ++*(int *) w->data;
+    });
+    CHECK(rc != 0);
+
+    // the close cancels the writes that are queued
+    loopTest.run(UNTIL(w_res.count == w_res.results.size()));
+    CHECK(rejected_cb == 0);
 }
 
 // there is nothing to encrypt in a zero-length write, but like uv_write() it completes
