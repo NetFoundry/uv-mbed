@@ -46,6 +46,29 @@ static void close_sock(uv_os_sock_t s) {
 #endif
 }
 
+// A loopback port that nothing has open right now, for a test that needs a fixed source port.
+// Not a port written into the test: the kernel hands every port in its ephemeral range to the
+// connections of other tests and processes, and one of them may still hold the port (open, or in
+// TIME_WAIT) when the test binds it. Ask for it just before it is used, after the test has made
+// its own listeners, so that they cannot be given it.
+static uint16_t unused_port(int family) {
+    uv_os_sock_t s = socket(family, SOCK_STREAM, 0);
+    REQUIRE(s != INVALID_SOCKET);
+    sockaddr_in addr4{};
+    sockaddr_in6 addr6{};
+    auto addr = family == AF_INET6 ? (sockaddr *) &addr6 : (sockaddr *) &addr4;
+    socklen_t len = family == AF_INET6 ? sizeof(addr6) : sizeof(addr4);
+    if (family == AF_INET6) {
+        uv_ip6_addr("::1", 0, &addr6);
+    } else {
+        uv_ip4_addr(TEST_SERVER, 0, &addr4);
+    }
+    REQUIRE(bind(s, addr, len) == 0);
+    REQUIRE(getsockname(s, addr, &len) == 0);
+    close_sock(s);
+    return ntohs(family == AF_INET6 ? addr6.sin6_port : addr4.sin_port);
+}
+
 TEST_CASE_METHOD(UvLoopTest, "default connect fail", "[connector]") {
     auto connector = tlsuv_global_connector();
 
@@ -367,8 +390,9 @@ TEST_CASE_METHOD(UvLoopTest, "connect with ipv4 source address", "[connector]") 
         if (result.called && result.err == 0) close_sock(result.sock);
     };
 
+    const uint16_t src_port = unused_port(AF_INET);
     sockaddr_in src_addr{};
-    uv_ip4_addr(TEST_SERVER, 58731, &src_addr);
+    uv_ip4_addr(TEST_SERVER, src_port, &src_addr);
     auto req = connector->connect(loop, connector, TEST_SERVER, target_port, (const sockaddr *) &src_addr,
                                   [](uv_os_sock_t s, int err, void *ctx) {
                                       auto r = (result_s *) ctx;
@@ -384,7 +408,7 @@ TEST_CASE_METHOD(UvLoopTest, "connect with ipv4 source address", "[connector]") 
     sockaddr_in local{};
     socklen_t local_len = sizeof(local);
     REQUIRE(getsockname(result.sock, (sockaddr *) &local, &local_len) == 0);
-    CHECK(ntohs(local.sin_port) == 58731);
+    CHECK(ntohs(local.sin_port) == src_port);
 }
 
 TEST_CASE_METHOD(UvLoopTest, "concurrent connects to different peers can share a fixed source address", "[connector]") {
@@ -442,8 +466,9 @@ TEST_CASE_METHOD(UvLoopTest, "concurrent connects to different peers can share a
         if (result2.called && result2.err == 0) close_sock(result2.sock);
     };
 
+    const uint16_t src_port = unused_port(AF_INET);
     sockaddr_in src_addr{};
-    uv_ip4_addr(TEST_SERVER, 58734, &src_addr); // the SAME fixed source port for both dials
+    uv_ip4_addr(TEST_SERVER, src_port, &src_addr); // the SAME fixed source port for both dials
 
     auto cb = [](uv_os_sock_t s, int err, void *ctx) {
         auto r = (result_s *) ctx;
@@ -469,8 +494,8 @@ TEST_CASE_METHOD(UvLoopTest, "concurrent connects to different peers can share a
     socklen_t l1 = sizeof(local1), l2 = sizeof(local2);
     REQUIRE(getsockname(result1.sock, (sockaddr *) &local1, &l1) == 0);
     REQUIRE(getsockname(result2.sock, (sockaddr *) &local2, &l2) == 0);
-    CHECK(ntohs(local1.sin_port) == 58734);
-    CHECK(ntohs(local2.sin_port) == 58734);
+    CHECK(ntohs(local1.sin_port) == src_port);
+    CHECK(ntohs(local2.sin_port) == src_port);
 }
 
 TEST_CASE_METHOD(UvLoopTest, "connect with ipv6 source address", "[connector]") {
@@ -505,8 +530,9 @@ TEST_CASE_METHOD(UvLoopTest, "connect with ipv6 source address", "[connector]") 
         if (result.called && result.err == 0) close_sock(result.sock);
     };
 
+    const uint16_t src_port = unused_port(AF_INET6);
     sockaddr_in6 src_addr{};
-    uv_ip6_addr("::1", 58732, &src_addr);
+    uv_ip6_addr("::1", src_port, &src_addr);
     auto req = connector->connect(loop, connector, "::1", target_port, (const sockaddr *) &src_addr,
                                   [](uv_os_sock_t s, int err, void *ctx) {
                                       auto r = (result_s *) ctx;
@@ -525,7 +551,7 @@ TEST_CASE_METHOD(UvLoopTest, "connect with ipv6 source address", "[connector]") 
     char ip[64];
     uv_ip6_name(&local, ip, sizeof(ip));
     CHECK(std::string(ip) == "::1");
-    CHECK(ntohs(local.sin6_port) == 58732);
+    CHECK(ntohs(local.sin6_port) == src_port);
 }
 
 TEST_CASE_METHOD(UvLoopTest, "connect races multiple candidates with source address family filter", "[connector][internet]") {
