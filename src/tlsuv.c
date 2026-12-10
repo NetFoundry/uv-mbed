@@ -400,6 +400,7 @@ static void process_connect(tlsuv_stream_t *clt, int status) {
     if (rc == TLS_HS_COMPLETE) {
         TLS_LOG(DEBG, "handshake completed");
         clt->conn_req = NULL;
+        clt->read_events = UV_READABLE | UV_DISCONNECT; // may have been stopped on an EOF, see on_clt_io()
         start_io(clt);
         req->cb(req, 0);
     } else {
@@ -621,6 +622,12 @@ static void on_clt_io(uv_poll_t *p, int status, int events) {
     tlsuv_stream_t *clt = container_of(p, tlsuv_stream_t, watcher);
     if (clt->conn_req) {
         TLS_LOG(VERB, "processing connect: events=%d status=%d", events, status);
+        // kqueue and epoll keep reporting the peer's EOF for as long as the socket is polled. An async engine
+        // reads it, finishes the handshake on its own and wakes us (data_async) when it has, so polling for
+        // reads again would only spin the loop until then
+        if ((events & UV_DISCONNECT) && clt->tls_engine && clt->tls_engine->setup_async) {
+            clt->read_events = 0;
+        }
         process_connect(clt, status);
         return;
     }
