@@ -21,9 +21,13 @@
 #include "um_debug.h"
 #include "util.h"
 
+#include <dirent.h>
+#include <errno.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -1339,12 +1343,48 @@ static unsigned next_keychain_seq(void) {
     return atomic_fetch_add(&seq, 1);
 }
 
+// A process that exits while an engine is still releasing its identity cannot delete the
+// keychain (the engine's reference is the last one), and neither can one that crashed.
+// Remove the keychains of processes that are gone; those of running ones are left alone.
+static void sweep_dead_keychains(const char* dir) {
+    DIR* d = opendir(dir);
+    if (d == NULL) {
+        return;
+    }
+    static const char prefix[] = "tlsuv-", suffix[] = ".keychain";
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char* name = ent->d_name;
+        size_t len = strlen(name);
+        if (strncmp(name, prefix, sizeof(prefix) - 1) != 0 ||
+            len <= sizeof(prefix) + sizeof(suffix) ||
+            strcmp(name + len - (sizeof(suffix) - 1), suffix) != 0) {
+            continue;
+        }
+        char* end = NULL;
+        long pid = strtol(name + sizeof(prefix) - 1, &end, 10);
+        if (*end != '-' || pid <= 0 || pid == getpid()) {
+            continue;
+        }
+        // only ESRCH says it is gone: EPERM is a process of someone else, which is running
+        if (kill((pid_t) pid, 0) == 0 || errno != ESRCH) {
+            continue;
+        }
+        char path[1024];
+        snprintf(path, sizeof(path), "%s%s", dir, name);
+        UM_LOG(DEBG, "removing the temp keychain of process %ld: %s", pid, path);
+        unlink(path);
+    }
+    closedir(d);
+}
+
 // a new keychain with one reference, the caller's; NULL on failure
 static struct applesec_keychain* keychain_create(void) {
     const char* dir = getenv("TMPDIR");
     if (dir == NULL) {
         dir = "/tmp/";
     }
+    sweep_dead_keychains(dir);
 
     struct applesec_keychain* k = tlsuv__calloc(1, sizeof(*k));
     k->refs = 1;

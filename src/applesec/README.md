@@ -277,7 +277,9 @@ connection. `engine_handshake()` holds peer ciphertext back until the relay exis
     `DbImpl::open()`, seen in CI and reproduced by the `[stress]` test). The file
     name comes from a process-wide counter, not the context's address, because a
     path taken over by a newer keychain would hand that late release the wrong
-    database.
+    database. A process that exits (or crashes) while an engine still holds the
+    identity cannot delete the keychain, so creating a keychain also removes the
+    `tlsuv-<pid>-*.keychain` files of processes that are no longer running.
   - **iOS** (and the other non-macOS targets), which have neither that call nor
     file keychains, and **macOS built with `-DTLSUV_APPLESEC_APP_KEYCHAIN=ON`**
     (which then uses the data protection keychain, `kSecUseDataProtectionKeychain`,

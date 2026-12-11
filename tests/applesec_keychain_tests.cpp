@@ -25,6 +25,7 @@
 #if APPLESEC_FILE_KEYCHAIN
 
 #include <dirent.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -129,6 +130,64 @@ TEST_CASE("applesec: the keychain outlives the context while an engine uses its 
         usleep(50 * 1000);
     }
     CHECK(keychain_files().count(keychain) == 0);
+}
+
+static bool path_exists(const std::string &path) {
+    return access(path.c_str(), F_OK) == 0;
+}
+
+static void touch(const std::string &path) {
+    FILE *f = fopen(path.c_str(), "w");
+    REQUIRE(f != nullptr);
+    fclose(f);
+}
+
+TEST_CASE("applesec: keychains left behind by dead processes are removed", "[engine][applesec][keychain]") {
+    // A process that exits while an engine is still releasing its identity cannot delete the
+    // keychain (the engine's reference is the last one), nor can one that crashed. The next
+    // keychain created sweeps those of processes that are gone, and only those.
+    const char *tmp = getenv("TMPDIR");
+    std::string dir = tmp ? tmp : "/tmp/";
+
+    pid_t dead = fork();
+    if (dead == 0) {
+        _exit(0);
+    }
+    REQUIRE(dead > 0);
+    int status = 0;
+    REQUIRE(waitpid(dead, &status, 0) == dead);
+
+    auto name = [&](pid_t pid, const char *tail) {
+        return dir + "tlsuv-" + std::to_string(pid) + "-" + tail + ".keychain";
+    };
+    std::string stale = name(dead, "7");
+    std::string stale_old = name(dead, "0x7a134ec000"); // named after the context's address
+    std::string running = name(getppid(), "7");          // the parent is still running
+    for (auto &p: {stale, stale_old, running}) {
+        touch(p);
+    }
+
+    auto before = keychain_files();
+    bool made_keychain, stale_gone, stale_old_gone, running_kept;
+    {
+        tls_ctx_holder ctx(nullptr);
+        ctx.set_identity(); // creates a keychain
+        made_keychain = !added_since(before).empty();
+        stale_gone = !path_exists(stale);
+        stale_old_gone = !path_exists(stale_old);
+        running_kept = path_exists(running);
+    }
+
+    unlink(stale.c_str());
+    unlink(stale_old.c_str());
+    unlink(running.c_str());
+
+    if (!made_keychain) {
+        SKIP("no file keychain: built with TLSUV_APPLESEC_APP_KEYCHAIN");
+    }
+    CHECK(stale_gone);
+    CHECK(stale_old_gone);
+    CHECK(running_kept);
 }
 
 // Hidden: run it as `all_tests "[stress]"`; TLSUV_STRESS_ITERATIONS sets the count.
