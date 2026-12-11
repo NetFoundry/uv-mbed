@@ -19,6 +19,7 @@
 #include "tlsuv/tls_engine.h"
 #include <Security/Security.h>
 #include <TargetConditionals.h>
+#include <stdatomic.h>
 
 // Where the client identity's key and certificate live: a temporary file keychain
 // on macOS, unless built with TLSUV_APPLESEC_APP_KEYCHAIN; the app's (data
@@ -27,6 +28,26 @@
 #define APPLESEC_FILE_KEYCHAIN 1
 #else
 #define APPLESEC_FILE_KEYCHAIN 0
+#endif
+
+#if APPLESEC_FILE_KEYCHAIN
+// The temporary file keychain behind a context's client identity, reference counted: the
+// context and every engine that took its identity hold a reference, and the last one deletes
+// the keychain. Network.framework releases an engine's identity on its own queue, after
+// the engine and even the context are gone, and releasing a keychain item reopens the
+// keychain's database: deleting the keychain with the context would pull it out from under
+// that release (a NULL dereference in Security's DbImpl::open()).
+struct applesec_keychain {
+    _Atomic int refs;
+    SecKeychainRef kc;
+    char *path;
+    // random passphrase, kept to unlock the keychain before each import
+    char pw[65];
+};
+
+// NULL is accepted by both
+struct applesec_keychain *applesec_keychain_retain(struct applesec_keychain *kc);
+void applesec_keychain_release(struct applesec_keychain *kc);
 #endif
 
 // resolved once, at key load/generate time. The kSecAttrKeyType value from
@@ -47,11 +68,8 @@ struct applesec_ctx {
     // [SecIdentityRef, intermediate SecCertificateRef...]; engine.c turns it into a sec_identity_t
     CFArrayRef ssl_chain;
 #if APPLESEC_FILE_KEYCHAIN
-    // file keychain backing ssl_chain[0]; deleted with the context
-    SecKeychainRef tmp_keychain;
-    char *tmp_keychain_path;
-    // random passphrase of tmp_keychain, kept to unlock it before each import
-    char tmp_keychain_pw[65];
+    // file keychain backing ssl_chain[0]; deleted once the context and its engines let go
+    struct applesec_keychain *keychain;
 #else
     // persistent refs of the keys and certificates this context added to the
     // app's keychain for ssl_chain[0]; deleted with the context
